@@ -851,9 +851,11 @@ pub enum Job {
     /// `outcome` (`passed`, `failed` or `not_checked`), `method` (like
     /// `gzip -t`) and `message`; the manifest records it as `checked`.
     /// Pruning keeps the number but never removes the newest snapshot that
-    /// passed (or predates checks), so there's at most one more; when that
-    /// one was kept beyond the number, `kept_last_good` is its id. A check
-    /// that doesn't pass doesn't fail the job.
+    /// passed, or was never checked (from before checks, or taken before a
+    /// deploy or a restore), so there's at most one more; when that one was
+    /// kept beyond the number, `kept_last_good` is its id. A check that was
+    /// cut short reads as `not_checked`. A check that doesn't pass doesn't
+    /// fail the job.
     Backup {
         service: String,
         reason: String,

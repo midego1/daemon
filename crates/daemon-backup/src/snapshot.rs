@@ -29,9 +29,10 @@ pub struct Manifest {
     /// snapshots never uploaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
-    /// How its check went, when it was taken as a backup that's checked.
-    /// None before backups were checked, and on snapshots never checked
-    /// (before a deploy or a restore).
+    /// How its check went, when it was taken as a backup that's checked;
+    /// `not_checked` while the check runs, so one a cancel or a restart cut
+    /// short stays that. None before backups were checked, and on snapshots
+    /// never checked (before a deploy or a restore).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<Outcome>,
 }
@@ -210,14 +211,15 @@ impl Snapshotter {
 
         progress.phase("verify", Some(85)).await;
         let dir = self.service_dir(&service.name).join(&manifest.id);
+        // Not checked until the check says otherwise: one cut short by a
+        // cancel or a restart must never count as good, the way a snapshot
+        // from before checks does.
+        manifest.checked = Some(Outcome::NotChecked);
+        record(&dir, &manifest)?;
         let verified = check.check(&dir, &manifest, cancel, progress).await?;
         progress.line(format!("check: {}", verified.message)).await;
         manifest.checked = Some(verified.outcome);
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
-        )
-        .map_err(|e| Failure::new("record", e.to_string()))?;
+        record(&dir, &manifest)?;
 
         let kept_good = self
             .prune(&service.name, reason, self.kept(), progress)
@@ -753,6 +755,15 @@ async fn shell_to_file(
     } else {
         Err(failure("dump", outcome, program))
     }
+}
+
+/// Writes a snapshot's manifest into its folder.
+fn record(dir: &Path, manifest: &Manifest) -> Result<(), Failure> {
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(manifest).unwrap_or_default(),
+    )
+    .map_err(|e| Failure::new("record", e.to_string()))
 }
 
 fn failure(phase: &str, outcome: ChildOutcome, what: &str) -> Failure {
@@ -1386,7 +1397,7 @@ mod tests {
     async fn backups_that_dont_pass_never_push_out_the_newest_good_one() {
         let (_dir, _app, service, strategy, snapshotter) = setup("one");
         let keeping = snapshotter.keeping(Some(2));
-        let (_tx, mut cancel) = watch::channel(false);
+        let (_tx, cancel) = watch::channel(false);
         let progress = progress();
         let take = |reason: &'static str, outcome: Outcome| {
             let keeping = keeping.clone();
@@ -1450,12 +1461,13 @@ mod tests {
             ]
         );
 
-        let (_, kept_good) = take("whole", Outcome::Passed).await;
+        let (whole, kept_good) = take("whole", Outcome::Passed).await;
         assert_eq!(kept_good, None);
         assert_eq!(ids(&snapshotter).len(), 2);
         assert!(!ids(&snapshotter).contains(&good));
 
         // A cancel during the check stops the job before anything is pruned.
+        let (_cancelled_tx, mut cancelled) = watch::channel(false);
         let failure = keeping
             .take_and_hold(
                 &service,
@@ -1463,7 +1475,7 @@ mod tests {
                 "cancelled",
                 1024,
                 &Cancelled,
-                &mut cancel,
+                &mut cancelled,
                 &progress,
             )
             .await
@@ -1471,6 +1483,21 @@ mod tests {
             .unwrap();
         assert_eq!(failure.phase, "cancelled");
         assert_eq!(ids(&snapshotter).len(), 3);
+        // The one cut short reads as not checked, not as good: it never
+        // stands in for the backup that passed.
+        let cut_short = snapshotter.list("app").pop().unwrap();
+        assert_eq!(cut_short.checked, Some(Outcome::NotChecked));
+        assert!(!cut_short.good());
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        for reason in ["faila", "failb"] {
+            let (_, kept_good) = take(reason, Outcome::Failed).await;
+            assert_eq!(kept_good.as_deref(), Some(whole.as_str()));
+            let on_disk = ids(&snapshotter);
+            assert_eq!(on_disk.len(), 3, "{on_disk:?}");
+            assert_eq!(on_disk[0], whole);
+        }
+        assert!(!ids(&snapshotter).contains(&cut_short.id));
     }
 
     #[tokio::test]
