@@ -862,8 +862,9 @@ pub enum Job {
     },
     /// Back a service up and send it to `destination`, under
     /// `<prefix>/<service>/<snapshot>/`. The result has `snapshot`,
-    /// `strategy`, `bytes`, `files` and `location`; with `keep`, for an S3
-    /// destination, also `removed_at_destination` (the snapshots removed
+    /// `strategy`, `bytes`, `files` and `location`; with `keep` or
+    /// `destination_keep`, for an S3 destination, also
+    /// `removed_at_destination` (the snapshots removed
     /// there, oldest first) or `destination_prune_failed` (why removing
     /// failed; the backup itself succeeded).
     ///
@@ -888,6 +889,12 @@ pub enum Job {
         /// keeps its default and nothing is removed at the destination.
         #[serde(default)]
         keep: Option<usize>,
+        /// How many are kept at an S3 destination when it isn't `keep`
+        /// (a database's own schedule); 2 to 90, under the same rules.
+        /// The machine still keeps `keep`. Without it the destination keeps
+        /// `keep`, as before; older panels don't send it.
+        #[serde(default)]
+        destination_keep: Option<usize>,
     },
     BackupReceiver {
         /// The one key to add (panels before key lists).
@@ -2110,12 +2117,32 @@ mod tests {
 
         let raw = serde_json::json!({
             "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
-            "destination": destination, "keep": 3,
+            "destination": destination.clone(), "keep": 3,
         });
-        let Job::BackupTo { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+        let Job::BackupTo {
+            keep,
+            destination_keep,
+            ..
+        } = serde_json::from_value::<Job>(raw).unwrap()
+        else {
             panic!("not a backup_to job");
         };
         assert_eq!(keep, Some(3));
+        assert_eq!(destination_keep, None, "panels before schedules send none");
+
+        let raw = serde_json::json!({
+            "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
+            "destination": destination, "keep": 3, "destination_keep": 30,
+        });
+        let Job::BackupTo {
+            keep,
+            destination_keep,
+            ..
+        } = serde_json::from_value::<Job>(raw).unwrap()
+        else {
+            panic!("not a backup_to job");
+        };
+        assert_eq!((keep, destination_keep), (Some(3), Some(30)));
 
         let raw = serde_json::json!({"type": "restore", "service": "db", "snapshot": "1-manual"});
         assert_eq!(

@@ -6,7 +6,7 @@ use daemon_audit::Actor;
 use daemon_capability::{DataOp, DeployOp, MachineOp, Operation, Request, ServiceOp};
 use daemon_jobs::{Failure, Handler, HandlerFuture, JobContext};
 use daemon_protocol::driver::Outbound;
-use daemon_protocol::{ActorKind, FirewallAction, Job, ServiceAction};
+use daemon_protocol::{ActorKind, BackupDestination, FirewallAction, Job, ServiceAction};
 use daemon_services::docker::DockerAdapter;
 use daemon_services::systemd::SystemdAdapter;
 use daemon_services::{Lifecycle, ManagedService, Registry, RunBy};
@@ -222,6 +222,28 @@ fn kept_note(app: &App, keep: Option<usize>) -> String {
         ", keeping the last {}",
         app.snapshotter.keeping(keep).kept()
     )
+}
+
+/// For the actions log of a backup sent to a destination, after
+/// [`kept_note`]: how many an S3 destination keeps when the panel gave it a
+/// number of its own. Without one it keeps the machine's, as before, and
+/// nothing is added.
+fn destination_note(
+    keep: Option<usize>,
+    destination_keep: Option<usize>,
+    destination: &BackupDestination,
+) -> String {
+    let at_destination = match (destination, destination_keep) {
+        (BackupDestination::S3 { .. }, Some(_)) => {
+            daemon_backup::offsite::kept_at_destination(keep, destination_keep)
+        }
+        _ => None,
+    };
+    match (at_destination, keep) {
+        (None, _) => String::new(),
+        (Some(n), None) => format!(", keeping the last {n} at the destination"),
+        (Some(n), Some(_)) => format!(", and {n} at the destination"),
+    }
 }
 
 /// Put a snapshot back, stopping and starting the service the way its
@@ -1312,6 +1334,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             prefix,
             destination,
             keep,
+            destination_keep,
         } => {
             let managed = managed(&app, &service).await?;
             let grant = authorize(Operation::Data(DataOp::Snapshot {
@@ -1326,6 +1349,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 &prefix,
                 &destination,
                 keep,
+                destination_keep,
             )
             .await;
             grant.finish(
@@ -1334,7 +1358,13 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     .as_ref()
                     .ok()
                     .and_then(|v| v["location"].as_str())
-                    .map(|l| format!("sent to {l}{}", kept_note(&app, keep)))
+                    .map(|l| {
+                        format!(
+                            "sent to {l}{}{}",
+                            kept_note(&app, keep),
+                            destination_note(keep, destination_keep, &destination)
+                        )
+                    })
                     .as_deref(),
             );
             result
@@ -1957,5 +1987,46 @@ mod secret_tests {
         for value in ["production", "npm_abc", "22"] {
             assert!(all.iter().any(|s| s == value), "{value}");
         }
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::destination_note;
+    use daemon_protocol::BackupDestination;
+
+    #[test]
+    fn the_log_names_the_destination_s_own_number_only_when_the_panel_sent_one() {
+        let s3 = BackupDestination::S3 {
+            endpoint: "https://s3.example".into(),
+            region: "eu".into(),
+            bucket: "b".into(),
+            access_key: "a".into(),
+            secret_key: "s".into(),
+            path_style: false,
+        };
+        let sftp = BackupDestination::Sftp {
+            host: "backup.example".into(),
+            port: 22,
+            user: "u".into(),
+            private_key: "k".into(),
+            host_key: None,
+        };
+
+        assert_eq!(destination_note(Some(7), None, &s3), "", "as before");
+        assert_eq!(
+            destination_note(Some(7), Some(30), &s3),
+            ", and 30 at the destination"
+        );
+        assert_eq!(
+            destination_note(None, Some(30), &s3),
+            ", keeping the last 30 at the destination"
+        );
+        assert_eq!(
+            destination_note(Some(7), Some(500), &s3),
+            ", and 90 at the destination"
+        );
+        // Nothing is removed at an SFTP destination.
+        assert_eq!(destination_note(Some(7), Some(30), &sftp), "");
     }
 }

@@ -63,6 +63,7 @@ pub async fn backup_to(
     prefix: &str,
     destination: &BackupDestination,
     keep: Option<usize>,
+    destination_keep: Option<usize>,
 ) -> Result<Value, Failure> {
     let started = Instant::now();
     let strategy = strategy_for(service).await?;
@@ -185,11 +186,13 @@ pub async fn backup_to(
     record_check(&mut result, &verified, held.kept_good.as_deref());
 
     if let Some((target, bucket)) = s3 {
-        // With the panel's number, the oldest of this machine's backups of
-        // the service beyond it go from the bucket too, but never the newest
-        // that passed its check. A panel that doesn't send one never asked
-        // for that, so nothing is removed.
-        if keep.is_some() {
+        // With the panel's number for the destination (or else the
+        // machine's), the oldest of this machine's backups of the service
+        // beyond it go from the bucket too, but never the newest that
+        // passed its check. A panel that sends neither never asked for
+        // that, so nothing is removed.
+        let at_destination = offsite::kept_at_destination(keep, destination_keep);
+        if at_destination.is_some() {
             ctx.progress.phase("prune", Some(98)).await;
         }
         let ledger = Removals {
@@ -205,7 +208,7 @@ pub async fn backup_to(
             &service.name,
             &object_base(prefix, &service.name, ""),
             &manifest.id,
-            keep,
+            at_destination,
             verified.outcome,
         )
         .await;

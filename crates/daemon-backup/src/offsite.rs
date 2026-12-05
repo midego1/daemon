@@ -166,7 +166,18 @@ fn own_keys(
     })
 }
 
-/// After an upload: with the job's `keep`, [`prune_after`] the backup
+/// How many of this machine's backups of a service a destination keeps:
+/// the job's `destination_keep`, or without one its `keep` (as panels from
+/// before the two could differ meant it), between [`crate::MIN_KEEP`] and
+/// [`crate::MAX_KEEP`]. None when the panel sent neither: nothing is
+/// removed there.
+pub fn kept_at_destination(keep: Option<usize>, destination_keep: Option<usize>) -> Option<usize> {
+    destination_keep
+        .or(keep)
+        .map(|k| k.clamp(crate::MIN_KEEP, crate::MAX_KEEP))
+}
+
+/// After an upload: with the number from [`kept_at_destination`], [`prune_after`] the backup
 /// just sent, which `checked` says how its check went. Without a number,
 /// nothing is listed or removed, and None.
 #[allow(clippy::too_many_arguments)]
@@ -894,6 +905,126 @@ mod tests {
         assert!(s3
             .keys()
             .contains(&format!("{BASE}/100-scheduled/postgres.sql")));
+    }
+
+    #[test]
+    fn the_destination_keeps_its_own_number_or_else_the_machine_s() {
+        assert_eq!(kept_at_destination(Some(7), Some(30)), Some(30));
+        assert_eq!(kept_at_destination(Some(30), Some(7)), Some(7));
+        assert_eq!(kept_at_destination(Some(7), None), Some(7), "older panels");
+        assert_eq!(kept_at_destination(None, Some(5)), Some(5));
+        assert_eq!(kept_at_destination(None, None), None);
+        // The same bounds as the machine's number.
+        assert_eq!(kept_at_destination(Some(7), Some(0)), Some(crate::MIN_KEEP));
+        assert_eq!(kept_at_destination(Some(7), Some(1)), Some(crate::MIN_KEEP));
+        assert_eq!(
+            kept_at_destination(Some(7), Some(500)),
+            Some(crate::MAX_KEEP)
+        );
+        assert_eq!(kept_at_destination(Some(500), None), Some(crate::MAX_KEEP));
+    }
+
+    #[tokio::test]
+    async fn the_destination_s_number_is_used_there_instead_of_the_machine_s() {
+        let ids = [
+            "100-scheduled",
+            "200-scheduled",
+            "300-scheduled",
+            "400-scheduled",
+            "500-scheduled",
+        ];
+        let after = |keep, destination_keep| {
+            let s3 = bucket_with(&ids);
+            async move {
+                after_upload(
+                    &s3,
+                    &Lines::default(),
+                    "m1",
+                    "postgres",
+                    BASE,
+                    "500-scheduled",
+                    kept_at_destination(keep, destination_keep),
+                    Outcome::Passed,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .removed
+            }
+        };
+
+        // The machine keeps 2, the destination 4.
+        assert_eq!(after(Some(2), Some(4)).await, vec!["100-scheduled"]);
+        // And fewer there than on the machine.
+        assert_eq!(
+            after(Some(4), Some(2)).await,
+            vec!["100-scheduled", "200-scheduled", "300-scheduled"]
+        );
+        // Without one, the machine's number, as before.
+        assert_eq!(
+            after(Some(2), None).await,
+            vec!["100-scheduled", "200-scheduled", "300-scheduled"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_newest_good_one_is_kept_beyond_the_destination_s_number() {
+        let s3 = FakeS3::default();
+        let ledger = Lines::default();
+        // The machine keeps 2, the destination 3.
+        let at_destination = kept_at_destination(Some(2), Some(3));
+        let upload = |id: &'static str, checked: Outcome| {
+            s3.backup_checked(
+                Some("m1"),
+                BASE,
+                "postgres",
+                id,
+                &["postgres.sql"],
+                Some(checked),
+            );
+            after_upload(
+                &s3,
+                &ledger,
+                "m1",
+                "postgres",
+                BASE,
+                id,
+                at_destination,
+                checked,
+            )
+        };
+
+        upload("100-scheduled", Outcome::Passed).await;
+        upload("200-scheduled", Outcome::Failed).await;
+        let pruned = upload("300-scheduled", Outcome::Failed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pruned, Pruned::default(), "3 is within the number");
+
+        let pruned = upload("400-scheduled", Outcome::Failed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pruned.kept_good.as_deref(), Some("100-scheduled"));
+        assert!(
+            pruned.removed.is_empty(),
+            "at most one more than the number"
+        );
+
+        let pruned = upload("500-scheduled", Outcome::NotChecked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pruned.kept_good.as_deref(), Some("100-scheduled"));
+        assert_eq!(pruned.removed, vec!["200-scheduled"]);
+
+        let pruned = upload("600-scheduled", Outcome::Passed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pruned.kept_good, None);
+        assert_eq!(pruned.removed, vec!["100-scheduled", "300-scheduled"]);
     }
 
     #[tokio::test]
