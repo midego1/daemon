@@ -82,6 +82,10 @@ pub fn explain_refusal(op: &Operation, reason: &Refusal) -> String {
             op.target()
         ),
         Refusal::UnmanagedUser => format!("{} is not a ServerOS-managed user", op.target()),
+        Refusal::NotAnUpload => format!(
+            "{} is not a backup ServerOS uploads for that service",
+            op.target()
+        ),
     }
 }
 
@@ -94,6 +98,7 @@ pub enum Refusal {
     NotCreatedByUs,
     NotAdopted,
     UnmanagedUser,
+    NotAnUpload,
 }
 
 pub fn checks_for(op: &Operation) -> Vec<Check> {
@@ -118,6 +123,7 @@ pub fn checks_for(op: &Operation) -> Vec<Check> {
             checks.push(Check::CreatedOrAdopted)
         }
         Operation::Machine(MachineOp::ManageSshKeys { .. }) => checks.push(Check::ManagedUser),
+        Operation::Data(DataOp::RemoveUploaded { .. }) => checks.push(Check::UploadedBackup),
         Operation::Data(DataOp::OpenTerminal { .. }) => checks.push(Check::ReadOnlyMode),
         _ => {}
     }
@@ -134,6 +140,7 @@ pub enum Check {
     CreatedByUs,
     CreatedOrAdopted,
     ManagedUser,
+    UploadedBackup,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -220,7 +227,8 @@ mod tests {
     fn removing_an_uploaded_backup_names_the_object_and_is_refused_read_only() {
         let remove = Operation::Data(DataOp::RemoveUploaded {
             service: "postgres".into(),
-            object: "s3://backups/acme/postgres/1700000000-scheduled/postgres.sql".into(),
+            bucket: "backups".into(),
+            key: "acme/postgres/1700000000-scheduled/postgres.sql".into(),
         });
         let checks = checks_for(&remove);
 
@@ -231,6 +239,7 @@ mod tests {
         );
         assert!(remove.mutates());
         assert!(checks.contains(&Check::ReadOnlyMode));
+        assert!(checks.contains(&Check::UploadedBackup));
         // Retention after a backup, like pruning on the machine: no one is
         // there to confirm it.
         assert!(!checks.contains(&Check::Confirmation));

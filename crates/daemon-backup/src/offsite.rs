@@ -1,15 +1,17 @@
 //! Retention at a backup's destination: after an upload, the oldest of a
 //! service's backups there beyond the number the machine keeps are removed.
 //!
-//! Only what this daemon wrote is ever touched: folders named like its
+//! Only what this machine uploaded is ever touched: folders named like its
 //! snapshots, directly under the service's own folder at the job's prefix,
-//! whose manifest names that service and that snapshot; and of those, only
-//! the files the manifest lists and the manifest itself. The backup just
-//! uploaded is never removed.
+//! whose manifest names this machine, that service and that snapshot; and
+//! of those, only the files the manifest lists and the manifest itself.
+//! The backup just uploaded is never removed, and nothing is when the job
+//! doesn't say how many to keep.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 
+use daemon_capability::uploads::{is_file_name, is_snapshot_id, service_folder};
 use daemon_jobs::Failure;
 
 use crate::snapshot::Manifest;
@@ -37,54 +39,19 @@ pub trait Ledger {
 pub struct Pruned {
     /// Snapshots removed, oldest first.
     pub removed: Vec<String>,
-    /// Folders that looked like old backups but whose manifest didn't say
-    /// this daemon wrote them for this service, with why.
+    /// Folders that looked like old backups but that this machine didn't
+    /// upload for this service, or can't tell, with why.
     pub left: Vec<String>,
 }
 
 /// Where a service's backups go at a destination: under the prefix, in a
 /// folder named after the service, one folder per snapshot.
 pub fn object_base(prefix: &str, service: &str, snapshot: &str) -> String {
-    let service: String = service
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-
-    [prefix.trim_matches('/'), &service, snapshot]
+    [prefix.trim_matches('/'), &service_folder(service), snapshot]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("/")
-}
-
-/// Whether `id` is shaped like a snapshot this daemon names: the time it
-/// was taken, a dash, and up to 12 letters and digits of its reason.
-pub fn is_snapshot_id(id: &str) -> bool {
-    let Some((time, reason)) = id.split_once('-') else {
-        return false;
-    };
-    !time.is_empty()
-        && time.len() <= 20
-        && time.bytes().all(|b| b.is_ascii_digit())
-        && reason.len() <= 12
-        && reason.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
-/// Whether `name` is a file name this daemon could have written into a
-/// snapshot's folder: no path, nothing hidden, nothing odd.
-fn is_plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 /// The snapshot folders under `folder` (ending in `/`) other than
@@ -104,7 +71,7 @@ pub fn candidates(keys: &[String], folder: &str, current: &str) -> Vec<String> {
         }
         let (manifest, foreign) = folders.entry(id).or_default();
         *manifest |= name == "manifest.json";
-        *foreign |= !is_plain_name(name);
+        *foreign |= !is_file_name(name);
     }
 
     let mut ours: Vec<String> = folders
@@ -122,43 +89,83 @@ fn taken_at(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The keys of a snapshot folder this daemon wrote for `service`, from its
-/// manifest: its files, then the manifest. Why not, when it isn't one.
+/// A snapshot folder this machine uploaded for the service.
+struct Own {
+    /// Its files that are there, then its manifest.
+    keys: Vec<String>,
+    /// Whether every file its manifest lists is there: one an earlier pass
+    /// cut short isn't a backup to count as kept.
+    whole: bool,
+}
+
+/// The keys of a snapshot folder this machine uploaded for `service`, from
+/// its manifest. Why not, when it isn't one.
 fn own_keys(
     manifest: &[u8],
+    machine: &str,
     service: &str,
     id: &str,
     dir: &str,
     listed: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<Own, String> {
     let manifest: Manifest =
         serde_json::from_slice(manifest).map_err(|_| "its manifest can't be read".to_string())?;
     if manifest.id != id || manifest.service != service {
         return Err("its manifest is for another backup".into());
     }
-    if manifest.files.iter().any(|f| !is_plain_name(&f.name)) {
+    match manifest.machine.as_deref() {
+        Some(m) if m == machine => {}
+        Some(_) => return Err("another machine uploaded it".into()),
+        None => return Err("it was uploaded before backups named their machine".into()),
+    }
+    // Kept apart on the machine; never uploaded today, and not counted here.
+    if manifest.reason == crate::PRE_DEPLOY {
+        return Err("it's a pre-deploy snapshot".into());
+    }
+    if manifest.files.iter().any(|f| !is_file_name(&f.name)) {
         return Err("its manifest names files outside it".into());
     }
     let manifest_key = format!("{dir}manifest.json");
-    let mut keys: Vec<String> = manifest
+    let mut files: Vec<String> = manifest
         .files
         .iter()
         .map(|f| format!("{dir}{}", f.name))
-        .filter(|k| *k != manifest_key && listed.contains(k))
+        .filter(|k| *k != manifest_key)
         .collect();
-    keys.dedup();
+    files.sort();
+    files.dedup();
+    let whole = files.iter().all(|k| listed.contains(k));
+    let mut keys: Vec<String> = files.into_iter().filter(|k| listed.contains(k)).collect();
     keys.push(manifest_key);
-    Ok(keys)
+    Ok(Own { keys, whole })
 }
 
-/// Removes the oldest of `service`'s backups under `base` (its folder at the
-/// destination, from [`object_base`] with no snapshot) beyond `keep`,
-/// counting `current` as one kept whether the listing shows it yet or not,
-/// and never removing it. Each snapshot's files go first and its manifest
-/// last, so one cut short is found and finished the next time.
+/// After an upload: with the job's `keep`, [`prune`]; without one, nothing
+/// is listed or removed, and None.
+#[allow(clippy::too_many_arguments)]
+pub async fn after_upload<S: ObjectStore + Sync, L: Ledger + Sync>(
+    store: &S,
+    ledger: &L,
+    machine: &str,
+    service: &str,
+    base: &str,
+    current: &str,
+    keep: Option<usize>,
+) -> Option<Result<Pruned, Failure>> {
+    let keep = keep?;
+    Some(prune(store, ledger, machine, service, base, current, keep).await)
+}
+
+/// Removes the oldest of `service`'s backups this `machine` uploaded under
+/// `base` (its folder at the destination, from [`object_base`] with no
+/// snapshot) beyond `keep`, counting `current` as one kept whether the
+/// listing shows it yet or not, and never removing it. Each snapshot's
+/// files go first and its manifest last, so one cut short is found and
+/// finished the next time.
 pub async fn prune<S: ObjectStore + Sync, L: Ledger + Sync>(
     store: &S,
     ledger: &L,
+    machine: &str,
     service: &str,
     base: &str,
     current: &str,
@@ -169,18 +176,19 @@ pub async fn prune<S: ObjectStore + Sync, L: Ledger + Sync>(
     let listed = store.list(&folder).await?;
     let mut pruned = Pruned::default();
 
-    // Every folder's manifest is read, newest first, so only backups this
-    // daemon wrote for this service count toward the number kept: two
-    // services whose names give the same folder don't crowd each other out.
+    // Every folder's manifest is read, newest first, so only this machine's
+    // backups of this service count toward the number kept: other machines
+    // sharing the prefix, or services whose names give the same folder,
+    // don't crowd them out, and aren't removed.
     let mut kept = 1;
     let mut old = Vec::new();
     for id in candidates(&listed, &folder, current) {
         let dir = format!("{folder}{id}/");
         let manifest = store.get(&format!("{dir}manifest.json")).await?;
-        match own_keys(&manifest, service, &id, &dir, &listed) {
+        match own_keys(&manifest, machine, service, &id, &dir, &listed) {
             Err(why) => pruned.left.push(format!("{dir}: {why}")),
-            Ok(_) if kept < keep => kept += 1,
-            Ok(keys) => old.push((id, keys)),
+            Ok(own) if own.whole && kept < keep => kept += 1,
+            Ok(own) => old.push((id, own.keys)),
         }
     }
 
@@ -211,6 +219,8 @@ mod tests {
         objects: Mutex<BTreeMap<String, Vec<u8>>>,
         deleted: Mutex<Vec<String>>,
         fail_delete: Option<String>,
+        /// Every list and get asked of it.
+        reads: Mutex<usize>,
     }
 
     impl FakeS3 {
@@ -218,8 +228,21 @@ mod tests {
             self.objects.lock().unwrap().insert(key.into(), body.into());
         }
 
-        /// A backup as `backup_to` uploads it.
+        /// A backup as `backup_to` on machine m1 uploads it.
         fn backup(&self, base: &str, service: &str, id: &str, files: &[&str]) {
+            self.backup_by(Some("m1"), base, service, id, files);
+        }
+
+        /// A backup uploaded by `machine`, or by a daemon from before
+        /// manifests named their machine.
+        fn backup_by(
+            &self,
+            machine: Option<&str>,
+            base: &str,
+            service: &str,
+            id: &str,
+            files: &[&str],
+        ) {
             let manifest = Manifest {
                 service: service.into(),
                 id: id.into(),
@@ -236,6 +259,7 @@ mod tests {
                     .collect(),
                 total_bytes: files.len() as u64,
                 uploaded_to: Some(format!("s3://bucket/{base}/{id}")),
+                machine: machine.map(String::from),
             };
             for name in files {
                 self.put(&format!("{base}/{id}/{name}"), "data");
@@ -253,6 +277,7 @@ mod tests {
 
     impl ObjectStore for FakeS3 {
         async fn list(&self, prefix: &str) -> Result<Vec<String>, Failure> {
+            *self.reads.lock().unwrap() += 1;
             Ok(self
                 .keys()
                 .into_iter()
@@ -261,6 +286,7 @@ mod tests {
         }
 
         async fn get(&self, key: &str) -> Result<Vec<u8>, Failure> {
+            *self.reads.lock().unwrap() += 1;
             self.objects
                 .lock()
                 .unwrap()
@@ -325,7 +351,7 @@ mod tests {
         ]);
         let ledger = Lines::default();
 
-        let pruned = prune(&s3, &ledger, "postgres", BASE, "400-scheduled", 2)
+        let pruned = prune(&s3, &ledger, "m1", "postgres", BASE, "400-scheduled", 2)
             .await
             .unwrap();
 
@@ -355,9 +381,17 @@ mod tests {
     async fn the_new_backup_counts_even_before_the_listing_shows_it() {
         let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
 
-        let pruned = prune(&s3, &Lines::default(), "postgres", BASE, "400-scheduled", 2)
-            .await
-            .unwrap();
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "400-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(pruned.removed, vec!["100-scheduled", "200-scheduled"]);
     }
@@ -366,9 +400,17 @@ mod tests {
     async fn the_new_backup_is_kept_even_when_its_clock_was_behind() {
         let s3 = bucket_with(&["100-scheduled", "500-scheduled", "600-scheduled"]);
 
-        prune(&s3, &Lines::default(), "postgres", BASE, "100-scheduled", 2)
-            .await
-            .unwrap();
+        prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "100-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
 
         assert!(s3
             .keys()
@@ -401,9 +443,17 @@ mod tests {
         // A folder whose manifest is for another service.
         s3.backup(BASE, "mysql", "70-scheduled", &["mysql.sql"]);
 
-        let pruned = prune(&s3, &Lines::default(), "postgres", BASE, "300-scheduled", 2)
-            .await
-            .unwrap();
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(pruned.removed, vec!["100-scheduled"]);
         assert_eq!(pruned.left.len(), 1, "{:?}", pruned.left);
@@ -445,6 +495,7 @@ mod tests {
         let pruned = prune(
             &s3,
             &Lines::default(),
+            "m1",
             "web app",
             "p/web-app",
             "500-scheduled",
@@ -472,9 +523,17 @@ mod tests {
             .unwrap()
             .remove("acme/web-1/postgres/100-scheduled/../../important.sql");
 
-        let pruned = prune(&s3, &Lines::default(), "postgres", BASE, "300-scheduled", 2)
-            .await
-            .unwrap();
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
 
         assert!(pruned.removed.is_empty());
         assert!(s3.deleted.lock().unwrap().is_empty());
@@ -488,7 +547,7 @@ mod tests {
             ..Default::default()
         };
 
-        let failed = prune(&s3, &ledger, "postgres", BASE, "300-scheduled", 2)
+        let failed = prune(&s3, &ledger, "m1", "postgres", BASE, "300-scheduled", 2)
             .await
             .unwrap_err();
 
@@ -502,9 +561,11 @@ mod tests {
         s3.fail_delete = Some("acme/web-1/postgres/100-scheduled/postgres.sql".into());
         let ledger = Lines::default();
 
-        assert!(prune(&s3, &ledger, "postgres", BASE, "300-scheduled", 2)
-            .await
-            .is_err());
+        assert!(
+            prune(&s3, &ledger, "m1", "postgres", BASE, "300-scheduled", 2)
+                .await
+                .is_err()
+        );
         assert!(s3.deleted.lock().unwrap().is_empty());
         assert!(ledger
             .lines
@@ -521,9 +582,17 @@ mod tests {
             .unwrap()
             .remove("acme/web-1/postgres/100-scheduled/postgres.sql");
 
-        let pruned = prune(&s3, &Lines::default(), "postgres", BASE, "300-scheduled", 2)
-            .await
-            .unwrap();
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(pruned.removed, vec!["100-scheduled"]);
         assert_eq!(
@@ -536,21 +605,172 @@ mod tests {
     async fn never_fewer_than_two() {
         let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
 
-        let pruned = prune(&s3, &Lines::default(), "postgres", BASE, "300-scheduled", 0)
-            .await
-            .unwrap();
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            0,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(pruned.removed, vec!["100-scheduled"]);
     }
 
-    #[test]
-    fn snapshot_ids_are_the_daemons_own() {
-        assert!(is_snapshot_id("1700000000-scheduled"));
-        assert!(is_snapshot_id("1700000000-"));
-        assert!(!is_snapshot_id("old-dumps"));
-        assert!(!is_snapshot_id("1700000000"));
-        assert!(!is_snapshot_id("1700000000-pre-deploy"));
-        assert!(!is_snapshot_id("1700000000-averyveryverylongreason"));
+    #[tokio::test]
+    async fn other_machines_sharing_the_prefix_keep_their_backups() {
+        // Two machines each run a "postgres" and upload to the same place.
+        let s3 = FakeS3::default();
+        for (n, machine) in [
+            (1, "m1"),
+            (2, "m2"),
+            (3, "m1"),
+            (4, "m2"),
+            (5, "m1"),
+            (6, "m2"),
+        ] {
+            s3.backup_by(
+                Some(machine),
+                BASE,
+                "postgres",
+                &format!("{n}00-scheduled"),
+                &["postgres.sql"],
+            );
+        }
+
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "500-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pruned.removed, vec!["100-scheduled"]);
+        assert_eq!(
+            pruned.left,
+            ["600", "400", "200"]
+                .map(|n| format!("{BASE}/{n}-scheduled/: another machine uploaded it"))
+        );
+        assert!(s3
+            .deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|k| k.starts_with(&format!("{BASE}/100-scheduled/"))));
+    }
+
+    #[tokio::test]
+    async fn backups_uploaded_before_manifests_named_their_machine_are_never_removed() {
+        let s3 = FakeS3::default();
+        for id in ["100-scheduled", "200-scheduled", "300-scheduled"] {
+            s3.backup_by(None, BASE, "postgres", id, &["postgres.sql"]);
+        }
+        s3.backup(BASE, "postgres", "400-scheduled", &["postgres.sql"]);
+
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "400-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
+
+        assert!(pruned.removed.is_empty());
+        assert_eq!(pruned.left.len(), 3);
+        assert!(pruned.left[0].ends_with("uploaded before backups named their machine"));
+        assert!(s3.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_number_nothing_is_even_listed() {
+        let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
+        let ledger = Lines::default();
+
+        let pruned =
+            after_upload(&s3, &ledger, "m1", "postgres", BASE, "300-scheduled", None).await;
+
+        assert!(pruned.is_none());
+        assert_eq!(*s3.reads.lock().unwrap(), 0);
+        assert!(s3.deleted.lock().unwrap().is_empty());
+        assert!(ledger.lines.lock().unwrap().is_empty());
+
+        let pruned = after_upload(
+            &s3,
+            &ledger,
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            Some(2),
+        )
+        .await;
+        assert_eq!(pruned.unwrap().unwrap().removed, vec!["100-scheduled"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_an_earlier_pass_cut_short_isnt_counted_as_kept() {
+        let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
+        // 200's dump went, its manifest didn't; then the number went up.
+        s3.objects
+            .lock()
+            .unwrap()
+            .remove(&format!("{BASE}/200-scheduled/postgres.sql"));
+
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            3,
+        )
+        .await
+        .unwrap();
+
+        // 100 is whole and kept; 200 is only a manifest, and goes.
+        assert_eq!(pruned.removed, vec!["200-scheduled"]);
+        assert!(s3
+            .keys()
+            .contains(&format!("{BASE}/100-scheduled/postgres.sql")));
+    }
+
+    #[tokio::test]
+    async fn pre_deploy_snapshots_are_left_alone() {
+        let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
+        let key = format!("{BASE}/50-predeploy/manifest.json");
+        s3.backup(BASE, "postgres", "50-predeploy", &["postgres.sql"]);
+        let mut manifest: Manifest =
+            serde_json::from_slice(&s3.objects.lock().unwrap()[&key]).unwrap();
+        manifest.reason = crate::PRE_DEPLOY.into();
+        s3.put(&key, serde_json::to_vec(&manifest).unwrap());
+
+        let pruned = prune(
+            &s3,
+            &Lines::default(),
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pruned.removed, vec!["100-scheduled"]);
+        assert!(s3.keys().contains(&key));
     }
 
     #[test]

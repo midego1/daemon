@@ -371,6 +371,7 @@ dependencies = [
 name = "daemon-backup"
 version = "0.1.0"
 dependencies = [
+ "daemon-capability",
  "daemon-core",
  "daemon-files",
  "daemon-http",

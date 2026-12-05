@@ -116,17 +116,42 @@ pub enum DeployOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataOp {
-    Snapshot { service: String },
-    Restore { service: String, snapshot: String },
-    UploadSnapshot { service: String },
-    RemoveUploaded { service: String, object: String },
-    Browse { path: PathBuf },
-    ReadFile { path: PathBuf },
-    WriteFile { path: PathBuf },
-    DeleteFile { path: PathBuf },
-    Chmod { path: PathBuf },
-    Chown { path: PathBuf },
-    OpenTerminal { user: String },
+    Snapshot {
+        service: String,
+    },
+    Restore {
+        service: String,
+        snapshot: String,
+    },
+    UploadSnapshot {
+        service: String,
+    },
+    RemoveUploaded {
+        service: String,
+        bucket: String,
+        key: String,
+    },
+    Browse {
+        path: PathBuf,
+    },
+    ReadFile {
+        path: PathBuf,
+    },
+    WriteFile {
+        path: PathBuf,
+    },
+    DeleteFile {
+        path: PathBuf,
+    },
+    Chmod {
+        path: PathBuf,
+    },
+    Chown {
+        path: PathBuf,
+    },
+    OpenTerminal {
+        user: String,
+    },
 }
 
 impl Operation {
@@ -188,8 +213,8 @@ impl Operation {
                 DataOp::Snapshot { .. } => "backup.create",
                 DataOp::Restore { .. } => "backup.restore",
                 DataOp::UploadSnapshot { .. } => "backup.upload",
-                // One object of a service's old backups at its destination
-                // (`s3://bucket/key`), once a newer one is uploaded.
+                // One object of a service's old backups in a bucket, once a
+                // newer one is uploaded.
                 DataOp::RemoveUploaded { .. } => "backup.remove_uploaded",
                 DataOp::Browse { .. } => "file.browse",
                 DataOp::ReadFile { .. } => "file.read",
@@ -262,7 +287,11 @@ impl Operation {
                     service.clone()
                 }
                 DataOp::Restore { service, snapshot } => format!("{service} {snapshot}"),
-                DataOp::RemoveUploaded { service, object } => format!("{service} {object}"),
+                DataOp::RemoveUploaded {
+                    service,
+                    bucket,
+                    key,
+                } => format!("{service} s3://{bucket}/{key}"),
                 DataOp::Browse { path }
                 | DataOp::ReadFile { path }
                 | DataOp::WriteFile { path }

@@ -104,6 +104,16 @@ pub async fn backup_to(
         BackupDestination::Sftp { host, .. } => format!("sftp://{host}/{base}"),
     };
     manifest.uploaded_to = Some(location.clone());
+    // So retention at a destination other machines share removes only
+    // this machine's backups.
+    let machine = app
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .machine
+        .id
+        .clone();
+    manifest.machine = Some(machine.clone());
     std::fs::write(
         dir.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
@@ -141,45 +151,46 @@ pub async fn backup_to(
                 .await?;
             }
 
-            // With the panel's number, the oldest backups of the service
-            // beyond it go from the bucket too. A panel that doesn't send
-            // one never asked for that, so nothing is removed.
-            if let Some(keep) = keep {
-                let kept = app.snapshotter.keeping(Some(keep)).kept();
+            // With the panel's number, the oldest of this machine's backups
+            // of the service beyond it go from the bucket too. A panel that
+            // doesn't send one never asked for that, so nothing is removed.
+            if keep.is_some() {
                 ctx.progress.phase("prune", Some(98)).await;
-                let ledger = Removals {
-                    broker: &app.broker,
-                    actor,
-                    service: &service.name,
-                    bucket,
-                };
-                let pruned = offsite::prune(
-                    &S3Store::new(&target),
-                    &ledger,
-                    &service.name,
-                    &object_base(prefix, &service.name, ""),
-                    &manifest.id,
-                    kept,
-                )
-                .await;
-                match pruned {
-                    Ok(pruned) => {
-                        for left in &pruned.left {
-                            ctx.progress.line(format!("left {left}")).await;
-                        }
-                        result["removed_at_destination"] = json!(pruned.removed);
+            }
+            let ledger = Removals {
+                broker: &app.broker,
+                actor,
+                service: &service.name,
+                bucket,
+            };
+            let pruned = offsite::after_upload(
+                &S3Store::new(&target),
+                &ledger,
+                &machine,
+                &service.name,
+                &object_base(prefix, &service.name, ""),
+                &manifest.id,
+                keep,
+            )
+            .await;
+            match pruned {
+                Some(Ok(pruned)) => {
+                    for left in &pruned.left {
+                        ctx.progress.line(format!("left {left}")).await;
                     }
-                    // The backup is there; the next one tries again.
-                    Err(e) => {
-                        ctx.progress
-                            .line(format!(
-                                "couldn't remove older backups at the destination: {}",
-                                e.message
-                            ))
-                            .await;
-                        result["destination_prune_failed"] = json!(e.message);
-                    }
+                    result["removed_at_destination"] = json!(pruned.removed);
                 }
+                // The backup is there; the next one tries again.
+                Some(Err(e)) => {
+                    ctx.progress
+                        .line(format!(
+                            "couldn't remove older backups at the destination: {}",
+                            e.message
+                        ))
+                        .await;
+                    result["destination_prune_failed"] = json!(e.message);
+                }
+                None => {}
             }
         }
         BackupDestination::Sftp {
@@ -225,7 +236,8 @@ impl Ledger for Removals<'_> {
                 actor: self.actor.clone(),
                 operation: Operation::Data(DataOp::RemoveUploaded {
                     service: self.service.into(),
-                    object: format!("s3://{}/{key}", self.bucket),
+                    bucket: self.bucket.into(),
+                    key: key.into(),
                 }),
                 confirmed: false,
             })
@@ -966,6 +978,7 @@ mod tests {
         for id in ["100-scheduled", "200-scheduled", "300-scheduled"] {
             let manifest = json!({
                 "service": "postgres", "id": id, "created_at": 1, "reason": "scheduled",
+                "machine": "m1",
                 "strategy": "pg_dumpall", "total_bytes": 1,
                 "files": [{"name": "postgres.sql", "bytes": 1, "sha256": "00"}],
             });
@@ -1000,6 +1013,7 @@ mod tests {
         let pruned = offsite::prune(
             &bucket,
             &ledger,
+            "m1",
             "postgres",
             &object_base("/acme/", "postgres", ""),
             "300-scheduled",
@@ -1049,6 +1063,7 @@ mod tests {
         let failed = offsite::prune(
             &bucket,
             &ledger,
+            "m1",
             "postgres",
             "acme/postgres",
             "300-scheduled",

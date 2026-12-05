@@ -195,40 +195,27 @@ impl<'a> S3Store<'a> {
         if (200..300).contains(&response.status) {
             Ok(response)
         } else {
-            Err(Failure::new(
-                "storage",
-                format!(
-                    "storage answered HTTP {}: {}",
-                    response.status,
-                    response.text().chars().take(300).collect::<String>()
-                ),
+            Err(
+                Failure::new("storage", storage_error(response.status, &response.text()))
+                    .with_next_step(
+                        "Check that the destination's key may list and delete in the bucket.",
+                    ),
             )
-            .with_next_step("Check that the destination's key may list and delete in the bucket."))
         }
     }
 }
 
 impl crate::offsite::ObjectStore for S3Store<'_> {
     async fn list(&self, prefix: &str) -> Result<Vec<String>, Failure> {
-        let mut keys = Vec::new();
-        let mut token: Option<String> = None;
-        for _ in 0..MAX_LIST_PAGES {
+        list_pages(prefix, |token| async move {
             let mut pairs = vec![("list-type", "2"), ("prefix", prefix)];
             if let Some(token) = &token {
                 pairs.push(("continuation-token", token));
             }
             let response = self.send("GET", "", &query(&pairs)).await?;
-            let page = parse_list(&response.text());
-            keys.extend(page.keys);
-            match page.next {
-                Some(next) => token = Some(next),
-                None => return Ok(keys),
-            }
-        }
-        Err(Failure::new(
-            "storage",
-            format!("more than {MAX_LIST_PAGES} pages of objects under {prefix}"),
-        ))
+            Ok(parse_list(&response.text()))
+        })
+        .await
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>, Failure> {
@@ -240,11 +227,66 @@ impl crate::offsite::ObjectStore for S3Store<'_> {
     }
 }
 
+/// Every key under `prefix`, a page at a time: `page` is asked for the
+/// first page with None, then for each next one with the token the last
+/// gave. Past [`MAX_LIST_PAGES`], or when a page says there's more but not
+/// where, it fails rather than count what it hasn't seen.
+pub async fn list_pages<F, Fut>(prefix: &str, mut page: F) -> Result<Vec<String>, Failure>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<ListPage, Failure>>,
+{
+    let mut keys = Vec::new();
+    let mut token = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let ListPage {
+            keys: more,
+            truncated,
+            next,
+        } = page(token.take()).await?;
+        keys.extend(more);
+        match (truncated, next) {
+            (false, _) => return Ok(keys),
+            (true, Some(next)) => token = Some(next),
+            (true, None) => {
+                return Err(Failure::new(
+                    "storage",
+                    format!(
+                        "the listing of {prefix} was cut short without saying where it goes on"
+                    ),
+                ))
+            }
+        }
+    }
+    Err(Failure::new(
+        "storage",
+        format!("more than {MAX_LIST_PAGES} pages of objects under {prefix}"),
+    ))
+}
+
+/// What a failed request says, for the job and the actions log: the
+/// status and S3's error code and message, never the rest of the body,
+/// which can echo the access key's id.
+fn storage_error(status: u16, body: &str) -> String {
+    let detail: Vec<String> = ["Code", "Message"]
+        .iter()
+        .filter_map(|name| element(body, name))
+        .map(|text| text.chars().filter(|c| !c.is_control()).take(200).collect())
+        .collect();
+    if detail.is_empty() {
+        format!("storage answered HTTP {status}")
+    } else {
+        format!("storage answered HTTP {status}: {}", detail.join(": "))
+    }
+}
+
 /// One page of a ListObjectsV2 answer.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ListPage {
     pub keys: Vec<String>,
-    /// The token for the next page, when the listing was cut short.
+    /// Whether there's more after this page.
+    pub truncated: bool,
+    /// The token for the next page.
     pub next: Option<String>,
 }
 
@@ -256,8 +298,12 @@ pub fn parse_list(xml: &str) -> ListPage {
         .filter_map(|contents| element(contents, "Key"))
         .collect();
     let truncated = element(xml, "IsTruncated").is_some_and(|t| t == "true");
-    let next = element(xml, "NextContinuationToken").filter(|t| truncated && !t.is_empty());
-    ListPage { keys, next }
+    let next = element(xml, "NextContinuationToken").filter(|t| !t.is_empty());
+    ListPage {
+        keys,
+        truncated,
+        next,
+    }
 }
 
 /// The text of the first `<name>` element in `xml`, unescaped.
@@ -339,15 +385,10 @@ pub async fn upload(
     if (200..300).contains(&response.status) {
         Ok(target.url(key))
     } else {
-        Err(Failure::new(
-            "upload",
-            format!(
-                "storage answered HTTP {}: {}",
-                response.status,
-                response.text().chars().take(300).collect::<String>()
-            ),
+        Err(
+            Failure::new("upload", storage_error(response.status, &response.text()))
+                .with_next_step("Check the bucket name, region, and credentials in the panel."),
         )
-        .with_next_step("Check the bucket name, region, and credentials in the panel."))
     }
 }
 
@@ -449,11 +490,76 @@ mod tests {
             Some("1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=")
         );
 
+        assert!(page.truncated);
         let last = parse_list(
             "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>",
         );
         assert_eq!(last, ListPage::default());
         assert_eq!(unescape("a & b &bogus; &lt;"), "a & b &bogus; <");
+    }
+
+    #[tokio::test]
+    async fn follows_every_page_of_a_long_listing() {
+        // 2500 keys, as S3 gives them: 1000 a page.
+        let all: Vec<String> = (0..2500).map(|n| format!("p/s/{n}-x/f")).collect();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let keys = list_pages("p/s/", |token: Option<String>| {
+            asked.lock().unwrap().push(token.clone());
+            let start: usize = token.map(|t| t.parse().unwrap()).unwrap_or(0);
+            let end = (start + 1000).min(all.len());
+            let page = ListPage {
+                keys: all[start..end].to_vec(),
+                truncated: end < all.len(),
+                next: (end < all.len()).then(|| end.to_string()),
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(keys, all);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![None, Some("1000".into()), Some("2000".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_never_ends_or_loses_its_place_fails() {
+        let endless = list_pages("p/", |_| async {
+            Ok(ListPage {
+                keys: vec!["p/k".into()],
+                truncated: true,
+                next: Some("again".into()),
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(endless.message.contains("more than 50 pages"));
+
+        let lost = list_pages("p/", |_| async {
+            Ok(ListPage {
+                keys: vec!["p/k".into()],
+                truncated: true,
+                next: None,
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(lost.message.contains("cut short"));
+    }
+
+    #[test]
+    fn a_storage_error_keeps_its_code_and_message_but_not_the_key_id() {
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match</Message><AWSAccessKeyId>AKIAIOSFODNN7EXAMPLE</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256</StringToSign></Error>";
+        assert_eq!(
+            storage_error(403, body),
+            "storage answered HTTP 403: SignatureDoesNotMatch: The request signature we calculated does not match"
+        );
+        assert_eq!(
+            storage_error(502, "<html>bad gateway AKIA</html>"),
+            "storage answered HTTP 502"
+        );
     }
 
     #[test]

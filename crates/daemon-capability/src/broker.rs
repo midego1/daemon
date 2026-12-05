@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use daemon_audit::{Actor, AuditLog, Entry, Outcome};
 use thiserror::Error;
 
-use crate::ops::{MachineOp, Operation, ServiceOp};
+use crate::ops::{DataOp, MachineOp, Operation, ServiceOp};
 use crate::policy::{self, Check, Created, Refusal};
 use crate::roots::PermittedRoots;
 
@@ -201,6 +201,12 @@ impl Broker {
                     }
                     _ => false,
                 },
+                Check::UploadedBackup => match op {
+                    Operation::Data(DataOp::RemoveUploaded { service, key, .. }) => {
+                        !crate::uploads::is_backup_of(service, key)
+                    }
+                    _ => false,
+                },
             };
 
             if failed {
@@ -212,6 +218,7 @@ impl Broker {
                     Check::CreatedByUs => Refusal::NotCreatedByUs,
                     Check::CreatedOrAdopted => Refusal::NotAdopted,
                     Check::ManagedUser => Refusal::UnmanagedUser,
+                    Check::UploadedBackup => Refusal::NotAnUpload,
                 });
             }
         }
@@ -516,5 +523,39 @@ mod tests {
                 .reason,
             Refusal::UnmanagedUser
         );
+    }
+
+    #[test]
+    fn only_a_services_uploaded_backups_can_be_removed_and_the_refusal_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker(dir.path());
+        let remove = |key: &str| {
+            broker.authorize(request(
+                Operation::Data(DataOp::RemoveUploaded {
+                    service: "postgres".into(),
+                    bucket: "backups".into(),
+                    key: key.into(),
+                }),
+                false,
+            ))
+        };
+
+        assert!(remove("acme/postgres/1700000000-scheduled/postgres.sql").is_ok());
+        for key in [
+            "acme/postgres/1700000000-scheduled/../../../important.sql",
+            "acme/mysql/1700000000-scheduled/mysql.sql",
+            "acme/postgres/1700000000-scheduled/sub/file",
+            "important.sql",
+        ] {
+            assert_eq!(
+                remove(key).unwrap_err().reason,
+                Refusal::NotAnUpload,
+                "{key}"
+            );
+        }
+        let log = log_lines(dir.path()).join("\n");
+        assert!(log.contains("backup.remove_uploaded"));
+        assert!(log.contains("postgres s3://backups/important.sql"));
+        assert!(log.contains("refused"));
     }
 }
