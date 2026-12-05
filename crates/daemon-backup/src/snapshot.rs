@@ -23,6 +23,11 @@ pub struct Manifest {
     pub total_bytes: u64,
     #[serde(default)]
     pub uploaded_to: Option<String>,
+    /// The machine that uploaded it, so retention at a destination several
+    /// machines share only removes its own. None before that, and on
+    /// snapshots never uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -342,6 +347,7 @@ impl Snapshotter {
             files,
             total_bytes: total,
             uploaded_to: None,
+            machine: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -1233,6 +1239,7 @@ mod tests {
                 files: vec![],
                 total_bytes: 0,
                 uploaded_to: None,
+                machine: None,
             };
             std::fs::write(
                 dir.join("manifest.json"),

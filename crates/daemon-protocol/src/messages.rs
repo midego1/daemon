@@ -846,14 +846,23 @@ pub enum Job {
         service: String,
         reason: String,
     },
+    /// Back a service up and send it to `destination`, under
+    /// `<prefix>/<service>/<snapshot>/`. The result has `snapshot`,
+    /// `strategy`, `bytes`, `files` and `location`; with `keep`, for an S3
+    /// destination, also `removed_at_destination` (the snapshots removed
+    /// there, oldest first) or `destination_prune_failed` (why removing
+    /// failed; the backup itself succeeded).
     BackupTo {
         service: String,
         reason: String,
         prefix: String,
         destination: BackupDestination,
-        /// How many of the service's backups the machine keeps, the oldest
-        /// removed beyond it; at least 2. Older panels don't send it, and the
-        /// daemon then keeps its default.
+        /// How many of the service's backups are kept, the oldest removed
+        /// beyond it; 2 to 90. On the machine, and for an S3 destination at
+        /// the destination too: there, only the backups this machine
+        /// uploaded for the service since manifests name their machine, and
+        /// never the one just sent. Older panels don't send it: the machine
+        /// keeps its default and nothing is removed at the destination.
         #[serde(default)]
         keep: Option<usize>,
     },

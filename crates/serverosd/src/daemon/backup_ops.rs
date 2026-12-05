@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daemon_audit::Actor;
-use daemon_backup::remote::{self, S3Target};
+use daemon_backup::offsite::{self, object_base, Ledger};
+use daemon_backup::remote::{self, S3Store, S3Target};
 use daemon_backup::{Manifest, Strategy};
-use daemon_capability::{MachineOp, Operation, Request};
+use daemon_capability::{DataOp, Grant, MachineOp, Operation, Request};
 use daemon_jobs::{run_child, Failure, JobContext};
 use daemon_protocol::BackupDestination;
 use daemon_services::ManagedService;
@@ -51,9 +52,11 @@ pub fn secrets(destination: &BackupDestination) -> Vec<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn backup_to(
     app: &App,
     ctx: &JobContext,
+    actor: &Actor,
     service: &ManagedService,
     reason: &str,
     prefix: &str,
@@ -101,6 +104,16 @@ pub async fn backup_to(
         BackupDestination::Sftp { host, .. } => format!("sftp://{host}/{base}"),
     };
     manifest.uploaded_to = Some(location.clone());
+    // So retention at a destination other machines share removes only
+    // this machine's backups.
+    let machine = app
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .machine
+        .id
+        .clone();
+    manifest.machine = Some(machine.clone());
     std::fs::write(
         dir.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
@@ -110,6 +123,7 @@ pub async fn backup_to(
     ctx.progress.phase("upload", Some(96)).await;
     let mut names: Vec<String> = manifest.files.iter().map(|f| f.name.clone()).collect();
     names.push("manifest.json".into());
+    let mut result = summary(&manifest, &location);
 
     match destination {
         BackupDestination::S3 {
@@ -136,6 +150,48 @@ pub async fn backup_to(
                 })
                 .await?;
             }
+
+            // With the panel's number, the oldest of this machine's backups
+            // of the service beyond it go from the bucket too. A panel that
+            // doesn't send one never asked for that, so nothing is removed.
+            if keep.is_some() {
+                ctx.progress.phase("prune", Some(98)).await;
+            }
+            let ledger = Removals {
+                broker: &app.broker,
+                actor,
+                service: &service.name,
+                bucket,
+            };
+            let pruned = offsite::after_upload(
+                &S3Store::new(&target),
+                &ledger,
+                &machine,
+                &service.name,
+                &object_base(prefix, &service.name, ""),
+                &manifest.id,
+                keep,
+            )
+            .await;
+            match pruned {
+                Some(Ok(pruned)) => {
+                    for left in &pruned.left {
+                        ctx.progress.line(format!("left {left}")).await;
+                    }
+                    result["removed_at_destination"] = json!(pruned.removed);
+                }
+                // The backup is there; the next one tries again.
+                Some(Err(e)) => {
+                    ctx.progress
+                        .line(format!(
+                            "couldn't remove older backups at the destination: {}",
+                            e.message
+                        ))
+                        .await;
+                    result["destination_prune_failed"] = json!(e.message);
+                }
+                None => {}
+            }
         }
         BackupDestination::Sftp {
             host,
@@ -159,7 +215,41 @@ pub async fn backup_to(
         }
     }
 
-    Ok(summary(&manifest, &location))
+    Ok(result)
+}
+
+/// Each object removed at a destination is written to the actions log,
+/// by its key, before it goes, and how it went after.
+struct Removals<'a> {
+    broker: &'a daemon_capability::Broker,
+    actor: &'a Actor,
+    service: &'a str,
+    bucket: &'a str,
+}
+
+impl Ledger for Removals<'_> {
+    type Entry = Grant;
+
+    fn before(&self, key: &str) -> Result<Grant, Failure> {
+        self.broker
+            .authorize(Request {
+                actor: self.actor.clone(),
+                operation: Operation::Data(DataOp::RemoveUploaded {
+                    service: self.service.into(),
+                    bucket: self.bucket.into(),
+                    key: key.into(),
+                }),
+                confirmed: false,
+            })
+            .map_err(super::handler::denied)
+    }
+
+    fn after(&self, grant: Grant, result: &Result<(), Failure>) {
+        grant.finish(
+            &result.as_ref().map(|_| ()).map_err(|e| e.message.clone()),
+            None,
+        );
+    }
 }
 
 fn summary(manifest: &Manifest, location: &str) -> Value {
@@ -170,25 +260,6 @@ fn summary(manifest: &Manifest, location: &str) -> Value {
         "files": manifest.files.len(),
         "location": location,
     })
-}
-
-fn object_base(prefix: &str, service: &str, snapshot: &str) -> String {
-    let service: String = service
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-
-    [prefix.trim_matches('/'), &service, snapshot]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// How to copy a service's data, or why there's nothing to copy. Containers
@@ -874,13 +945,137 @@ mod tests {
         );
     }
 
-    #[test]
-    fn objects_go_under_the_prefix_service_and_snapshot() {
-        assert_eq!(
-            object_base("/workspace/machine/", "serveros-mc", "1700-daily"),
-            "workspace/machine/serveros-mc/1700-daily"
-        );
-        assert_eq!(object_base("", "a b", "1"), "a-b/1");
+    /// A bucket in memory.
+    #[derive(Default)]
+    struct Bucket(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+
+    impl daemon_backup::offsite::ObjectStore for Bucket {
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, Failure> {
+            let objects = self.0.lock().unwrap();
+            Ok(objects
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect())
+        }
+
+        async fn get(&self, key: &str) -> Result<Vec<u8>, Failure> {
+            let objects = self.0.lock().unwrap();
+            objects
+                .get(key)
+                .cloned()
+                .ok_or_else(|| Failure::new("storage", "404"))
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), Failure> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    fn bucket_of_three() -> Bucket {
+        let bucket = Bucket::default();
+        for id in ["100-scheduled", "200-scheduled", "300-scheduled"] {
+            let manifest = json!({
+                "service": "postgres", "id": id, "created_at": 1, "reason": "scheduled",
+                "machine": "m1",
+                "strategy": "pg_dumpall", "total_bytes": 1,
+                "files": [{"name": "postgres.sql", "bytes": 1, "sha256": "00"}],
+            });
+            let mut objects = bucket.0.lock().unwrap();
+            objects.insert(format!("acme/postgres/{id}/postgres.sql"), b"x".to_vec());
+            objects.insert(
+                format!("acme/postgres/{id}/manifest.json"),
+                manifest.to_string().into_bytes(),
+            );
+        }
+        bucket
+    }
+
+    fn broker(dir: &Path) -> daemon_capability::Broker {
+        let audit = daemon_audit::AuditLog::open(&dir.join("actions.log")).unwrap();
+        daemon_capability::Broker::new(std::sync::Arc::new(audit), Default::default())
+    }
+
+    #[tokio::test]
+    async fn the_actions_log_names_each_object_before_it_goes_and_never_a_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker(dir.path());
+        let bucket = bucket_of_three();
+        let actor = Actor::scheduler();
+        let ledger = Removals {
+            broker: &broker,
+            actor: &actor,
+            service: "postgres",
+            bucket: "backups",
+        };
+
+        let pruned = offsite::prune(
+            &bucket,
+            &ledger,
+            "m1",
+            "postgres",
+            &object_base("/acme/", "postgres", ""),
+            "300-scheduled",
+            2,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pruned.removed, vec!["100-scheduled"]);
+        let log = std::fs::read_to_string(dir.path().join("actions.log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 4, "{log}");
+        for (line, (key, outcome)) in lines.iter().zip([
+            ("postgres.sql", "started"),
+            ("postgres.sql", "ok"),
+            ("manifest.json", "started"),
+            ("manifest.json", "ok"),
+        ]) {
+            assert!(line.contains("backup.remove_uploaded"), "{line}");
+            assert!(
+                line.contains(&format!(
+                    "postgres s3://backups/acme/postgres/100-scheduled/{key}"
+                )),
+                "{line}"
+            );
+            assert!(line.contains(outcome), "{line}");
+        }
+        assert!(!log.contains("200-scheduled") && !log.contains("300-scheduled"));
+        // The target is the bucket and key; credentials aren't part of it.
+        assert!(!log.contains("AKIA") && !log.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn a_read_only_machine_removes_nothing_at_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker(dir.path());
+        broker.set_read_only(true);
+        let bucket = bucket_of_three();
+        let actor = Actor::scheduler();
+        let ledger = Removals {
+            broker: &broker,
+            actor: &actor,
+            service: "postgres",
+            bucket: "backups",
+        };
+
+        let failed = offsite::prune(
+            &bucket,
+            &ledger,
+            "m1",
+            "postgres",
+            "acme/postgres",
+            "300-scheduled",
+            2,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(failed.message.contains("read-only"), "{}", failed.message);
+        assert_eq!(bucket.0.lock().unwrap().len(), 6);
+        let log = std::fs::read_to_string(dir.path().join("actions.log")).unwrap();
+        assert!(log.contains("refused"), "{log}");
     }
 
     #[test]

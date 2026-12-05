@@ -129,7 +129,7 @@ fn actor_of(ctx: &JobContext) -> Actor {
     actor
 }
 
-fn denied(d: daemon_capability::Denied) -> Failure {
+pub(super) fn denied(d: daemon_capability::Denied) -> Failure {
     Failure::new("policy", d.explanation).with_next_step(
         "This action is outside what ServerOS may do on this machine; see the Trust page.",
     )
@@ -1306,6 +1306,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let result = super::backup_ops::backup_to(
                 &app,
                 &ctx,
+                &actor,
                 &managed,
                 &reason,
                 &prefix,
