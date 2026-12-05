@@ -58,6 +58,7 @@ pub async fn backup_to(
     reason: &str,
     prefix: &str,
     destination: &BackupDestination,
+    keep: Option<usize>,
 ) -> Result<Value, Failure> {
     let strategy = strategy_for(service).await?;
     ctx.progress
@@ -75,9 +76,12 @@ pub async fn backup_to(
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
     let mut cancel = ctx.cancel.clone();
-    let mut manifest = app
+    // The service's lock is held through the upload, so another backup or
+    // restore of it can't prune this snapshot while it's being sent.
+    let (mut manifest, _busy) = app
         .snapshotter
-        .take(
+        .keeping(keep)
+        .take_and_hold(
             service,
             &strategy,
             reason,
