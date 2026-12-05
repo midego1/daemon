@@ -155,9 +155,10 @@ fn own_keys(
     Ok(Own { keys, whole })
 }
 
-/// After an upload and its check: with the job's `keep`, [`prune`].
-/// Without one, or when the backup just sent failed its check (so it can't
-/// stand in for one removed), nothing is listed or removed, and None.
+/// After an upload: with the job's `keep`, and when the backup just sent
+/// passed its check, [`prune`]. Without a number, or after a backup that
+/// failed its check or couldn't be checked (so it can't stand in for one
+/// removed), nothing is listed or removed, and None.
 #[allow(clippy::too_many_arguments)]
 pub async fn after_upload<S: ObjectStore + Sync, L: Ledger + Sync>(
     store: &S,
@@ -170,7 +171,7 @@ pub async fn after_upload<S: ObjectStore + Sync, L: Ledger + Sync>(
     checked: Outcome,
 ) -> Option<Result<Pruned, Failure>> {
     let keep = keep?;
-    if checked == Outcome::Failed {
+    if checked != Outcome::Passed {
         return None;
     }
     Some(prune(store, ledger, machine, service, base, current, keep).await)
@@ -750,10 +751,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_backup_that_failed_its_check_pushes_nothing_out() {
+    async fn only_a_backup_that_passed_its_check_pushes_older_ones_out() {
         let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
         let ledger = Lines::default();
 
+        for checked in [Outcome::Failed, Outcome::NotChecked] {
+            let pruned = after_upload(
+                &s3,
+                &ledger,
+                "m1",
+                "postgres",
+                BASE,
+                "300-scheduled",
+                Some(2),
+                checked,
+            )
+            .await;
+
+            assert!(pruned.is_none(), "{checked:?}");
+            assert_eq!(*s3.reads.lock().unwrap(), 0);
+            assert!(s3.deleted.lock().unwrap().is_empty());
+            assert!(ledger.lines.lock().unwrap().is_empty());
+        }
+
         let pruned = after_upload(
             &s3,
             &ledger,
@@ -762,26 +782,7 @@ mod tests {
             BASE,
             "300-scheduled",
             Some(2),
-            Outcome::Failed,
-        )
-        .await;
-
-        assert!(pruned.is_none());
-        assert_eq!(*s3.reads.lock().unwrap(), 0);
-        assert!(s3.deleted.lock().unwrap().is_empty());
-        assert!(ledger.lines.lock().unwrap().is_empty());
-
-        // One that couldn't be checked says nothing against it, as before
-        // there were checks.
-        let pruned = after_upload(
-            &s3,
-            &ledger,
-            "m1",
-            "postgres",
-            BASE,
-            "300-scheduled",
-            Some(2),
-            Outcome::NotChecked,
+            Outcome::Passed,
         )
         .await;
         assert_eq!(pruned.unwrap().unwrap().removed, vec!["100-scheduled"]);

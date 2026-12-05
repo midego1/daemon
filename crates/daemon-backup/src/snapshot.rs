@@ -11,6 +11,7 @@ use tokio::sync::{watch, OwnedMutexGuard};
 
 use crate::retention;
 use crate::strategy::Strategy;
+use crate::verify::{Check, Verified};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
@@ -137,6 +138,8 @@ impl Snapshotter {
         manifests
     }
 
+    /// Takes a snapshot and prunes older ones, without checking it: for
+    /// the snapshots taken before a deploy or a restore.
     pub async fn take(
         &self,
         service: &ManagedService,
@@ -146,31 +149,51 @@ impl Snapshotter {
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<Manifest, Failure> {
-        self.take_and_hold(service, strategy, reason, estimate, cancel, progress)
-            .await
-            .map(|(manifest, _)| manifest)
-    }
-
-    /// Takes a snapshot, and gives back the service's lock with it, so no
-    /// other backup or restore of the service can prune the snapshot while
-    /// the caller still uses it (to upload it, say). Dropping the guard lets
-    /// them run.
-    pub async fn take_and_hold(
-        &self,
-        service: &ManagedService,
-        strategy: &Strategy,
-        reason: &str,
-        estimate: u64,
-        cancel: &mut watch::Receiver<bool>,
-        progress: &Progress,
-    ) -> Result<(Manifest, OwnedMutexGuard<()>), Failure> {
-        let busy = self.one_at_a_time(&service.name, cancel, progress).await?;
+        let _busy = self.one_at_a_time(&service.name, cancel, progress).await?;
         let manifest = self
             .take_unpruned(service, strategy, reason, estimate, cancel, progress)
             .await?;
         self.prune(&service.name, reason, self.kept(), progress)
             .await;
-        Ok((manifest, busy))
+        Ok(manifest)
+    }
+
+    /// Takes a snapshot and checks it with `check` before pruning: older
+    /// snapshots are pruned only when it passed, so one that's damaged, or
+    /// couldn't be checked, never pushes out the last good one. A cancel
+    /// during the check stops there, with nothing pruned.
+    ///
+    /// Gives back the service's lock too, so no other backup or restore of
+    /// the service can prune the snapshot while the caller still uses it
+    /// (to upload it, say). Dropping the guard lets them run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn take_and_hold<C: Check>(
+        &self,
+        service: &ManagedService,
+        strategy: &Strategy,
+        reason: &str,
+        estimate: u64,
+        check: &C,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(Manifest, Verified, OwnedMutexGuard<()>), Failure> {
+        let busy = self.one_at_a_time(&service.name, cancel, progress).await?;
+        let manifest = self
+            .take_unpruned(service, strategy, reason, estimate, cancel, progress)
+            .await?;
+
+        progress.phase("verify", Some(85)).await;
+        let dir = self.service_dir(&service.name).join(&manifest.id);
+        let verified = check.check(&dir, &manifest, cancel, progress).await?;
+        progress.line(format!("check: {}", verified.message)).await;
+        match verified.outcome.kept_older_because() {
+            None => {
+                self.prune(&service.name, reason, self.kept(), progress)
+                    .await
+            }
+            Some(why) => progress.line(why).await,
+        }
+        Ok((manifest, verified, busy))
     }
 
     /// Takes a snapshot without removing old ones, for a restore, which
@@ -228,6 +251,7 @@ impl Snapshotter {
                     &[
                         "--all-databases",
                         "--single-transaction",
+                        "--comments",
                         "--routines",
                         "--triggers",
                         "--events",
@@ -632,7 +656,7 @@ impl Snapshotter {
 /// Dumps every database in a MySQL or MariaDB container as root, with the
 /// password its image was started with (none if it allows that). Run with
 /// `sh -c` inside the container; it has no single quotes.
-pub const MYSQL_DUMP: &str = r#"D=mysqldump; command -v mariadb-dump >/dev/null 2>&1 && D=mariadb-dump; P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if [ -n "$P" ]; then set -- -p"$P"; fi; exec $D --all-databases --single-transaction --routines --triggers --events -uroot "$@""#;
+pub const MYSQL_DUMP: &str = r#"D=mysqldump; command -v mariadb-dump >/dev/null 2>&1 && D=mariadb-dump; P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if [ -n "$P" ]; then set -- -p"$P"; fi; exec $D --all-databases --single-transaction --comments --routines --triggers --events -uroot "$@""#;
 
 /// Loads a dump into a MySQL or MariaDB container, the same way.
 pub const MYSQL_CLIENT: &str = r#"C=mysql; command -v mariadb >/dev/null 2>&1 && C=mariadb; P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if [ -n "$P" ]; then set -- -p"$P"; fi; exec $C -uroot "$@""#;
@@ -756,6 +780,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::verify::Outcome;
 
     fn progress() -> Progress {
         let state = Arc::new(State::in_memory().unwrap());
@@ -1073,12 +1098,13 @@ mod tests {
         let (_restore_tx, mut restore_cancel) = watch::channel(false);
 
         // A backup that's still being uploaded holds the service's lock.
-        let (_, uploading) = snapshotter
+        let (_, _, uploading) = snapshotter
             .take_and_hold(
                 &service,
                 &strategy,
                 "manual",
                 1024,
+                &Says(Outcome::Passed),
                 &mut restore_cancel,
                 &progress,
             )
@@ -1267,5 +1293,127 @@ mod tests {
         assert!(!kept.contains(&"2-scheduled".to_string()));
         assert!(kept.contains(&"3-scheduled".to_string()));
         assert!(kept.contains(&restoring.id) && kept.contains(&safety));
+    }
+
+    /// A check that finds what it's told to, or is cancelled.
+    struct Says(Outcome);
+
+    impl Check for Says {
+        async fn check(
+            &self,
+            _: &Path,
+            _: &Manifest,
+            _: &mut watch::Receiver<bool>,
+            _: &Progress,
+        ) -> Result<Verified, Failure> {
+            Ok(Verified {
+                outcome: self.0,
+                method: "test".into(),
+                message: "test".into(),
+            })
+        }
+    }
+
+    struct Cancelled;
+
+    impl Check for Cancelled {
+        async fn check(
+            &self,
+            _: &Path,
+            _: &Manifest,
+            _: &mut watch::Receiver<bool>,
+            _: &Progress,
+        ) -> Result<Verified, Failure> {
+            Err(Failure::new("cancelled", "cancelled while checking"))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_backup_that_passed_its_check_prunes_older_ones() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let keeping = snapshotter.keeping(Some(2));
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let take = |reason: &'static str, outcome: Outcome| {
+            let keeping = keeping.clone();
+            let (service, strategy, progress) =
+                (service.clone(), strategy.clone(), progress.clone());
+            let mut cancel = cancel.clone();
+            async move {
+                let (manifest, verified, _) = keeping
+                    .take_and_hold(
+                        &service,
+                        &strategy,
+                        reason,
+                        1024,
+                        &Says(outcome),
+                        &mut cancel,
+                        &progress,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(verified.outcome, outcome);
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                manifest.id
+            }
+        };
+
+        let first = take("first", Outcome::Passed).await;
+        take("second", Outcome::Passed).await;
+        take("damaged", Outcome::Failed).await;
+        assert_eq!(
+            ids(&snapshotter).len(),
+            3,
+            "a damaged one pushes nothing out"
+        );
+        assert!(ids(&snapshotter).contains(&first));
+        take("unchecked", Outcome::NotChecked).await;
+        assert_eq!(
+            ids(&snapshotter).len(),
+            4,
+            "nor does one that couldn't be checked"
+        );
+
+        take("whole", Outcome::Passed).await;
+        assert_eq!(ids(&snapshotter).len(), 2);
+        assert!(!ids(&snapshotter).contains(&first));
+
+        // A cancel during the check stops the job before anything is pruned.
+        let failure = keeping
+            .take_and_hold(
+                &service,
+                &strategy,
+                "cancelled",
+                1024,
+                &Cancelled,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.phase, "cancelled");
+        assert_eq!(ids(&snapshotter).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_backup_of_files_is_checked_with_gzip_t() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let (_tx, mut cancel) = watch::channel(false);
+
+        let (_, verified, _) = snapshotter
+            .take_and_hold(
+                &service,
+                &strategy,
+                "manual",
+                1024,
+                &crate::verify::Before(std::time::Instant::now() + Duration::from_secs(600)),
+                &mut cancel,
+                &progress(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(verified.outcome, Outcome::Passed, "{}", verified.message);
+        assert_eq!(verified.method, "gzip -t");
     }
 }

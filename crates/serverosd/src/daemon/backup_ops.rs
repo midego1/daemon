@@ -80,9 +80,11 @@ pub async fn backup_to(
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
     let mut cancel = ctx.cancel.clone();
-    // The service's lock is held through the upload, so another backup or
-    // restore of it can't prune this snapshot while it's being sent.
-    let (mut manifest, _busy) = app
+    // Checked on the machine before older backups are pruned, there and at
+    // the destination. The service's lock is held through the upload, so
+    // another backup or restore of it can't prune this snapshot while it's
+    // being sent.
+    let (mut manifest, verified, _busy) = app
         .snapshotter
         .keeping(keep)
         .take_and_hold(
@@ -90,6 +92,7 @@ pub async fn backup_to(
             &strategy,
             reason,
             estimate,
+            &verify::Before(started + ctx.timeout),
             &mut cancel,
             &ctx.progress,
         )
@@ -176,24 +179,23 @@ pub async fn backup_to(
         }
     };
 
-    // What was sent is checked from the copy on the machine: S3 refuses an
-    // upload whose body doesn't match the SHA-256 it was signed with, and
-    // sftp stops at the first file it couldn't put, so the copy there is
-    // the same.
-    ctx.progress.phase("verify", Some(97)).await;
-    let verified = verify::verify(&dir, &manifest, &mut cancel, &ctx.progress).await;
-    ctx.progress
-        .line(format!("check: {}", verified.message))
-        .await;
-    let damaged = verified.outcome == verify::Outcome::Failed;
-    result["verify"] = json!(verified);
+    // The upload doesn't watch for a cancel; one that came during it stops
+    // the job here, before anything is removed at the destination.
+    if *cancel.borrow() {
+        let what = format!("cancelled after the backup was sent to {location}");
+        return Err(Failure::new(
+            "cancelled",
+            format!("{what}; nothing older was removed there"),
+        ));
+    }
+    record_check(&mut result, &verified, keep.is_some() && s3.is_some());
 
     if let Some((target, bucket)) = s3 {
         // With the panel's number, the oldest of this machine's backups of
         // the service beyond it go from the bucket too. A panel that doesn't
         // send one never asked for that, so nothing is removed; nor is
-        // anything after a backup that failed its check.
-        if keep.is_some() && !damaged {
+        // anything after a backup that didn't pass its check.
+        if keep.is_some() && verified.outcome == verify::Outcome::Passed {
             ctx.progress.phase("prune", Some(98)).await;
         }
         let ledger = Removals {
@@ -229,11 +231,6 @@ pub async fn backup_to(
                     ))
                     .await;
                 result["destination_prune_failed"] = json!(e.message);
-            }
-            None if keep.is_some() && damaged => {
-                result["destination_prune_skipped"] = json!(
-                    "the backup just sent failed its check, so the older ones there were kept"
-                );
             }
             None => {}
         }
@@ -275,6 +272,19 @@ impl Ledger for Removals<'_> {
             &result.as_ref().map(|_| ()).map_err(|e| e.message.clone()),
             None,
         );
+    }
+}
+
+/// How the backup's check went, and, when it didn't pass, that older
+/// backups were kept: on the machine always, at the destination when the
+/// job asked for some to be removed there.
+fn record_check(result: &mut Value, verified: &verify::Verified, prunes_destination: bool) {
+    result["verify"] = json!(verified);
+    if let Some(why) = verified.outcome.kept_older_because() {
+        result["machine_prune_skipped"] = json!(why);
+        if prunes_destination {
+            result["destination_prune_skipped"] = json!(why);
+        }
     }
 }
 
@@ -1112,6 +1122,54 @@ mod tests {
         assert_eq!(bucket.0.lock().unwrap().len(), 6);
         let log = std::fs::read_to_string(dir.path().join("actions.log")).unwrap();
         assert!(log.contains("refused"), "{log}");
+    }
+
+    fn verified(outcome: verify::Outcome) -> verify::Verified {
+        verify::Verified {
+            outcome,
+            method: "gzip -t".into(),
+            message: "files.tar.gz passed gzip -t".into(),
+        }
+    }
+
+    #[test]
+    fn a_backup_that_passed_says_how_and_nothing_was_kept_back() {
+        let mut result = json!({"snapshot": "1-manual"});
+        record_check(&mut result, &verified(verify::Outcome::Passed), true);
+        assert_eq!(
+            result,
+            json!({
+                "snapshot": "1-manual",
+                "verify": {"outcome": "passed", "method": "gzip -t", "message": "files.tar.gz passed gzip -t"},
+            })
+        );
+    }
+
+    #[test]
+    fn a_backup_that_didnt_pass_says_the_older_ones_were_kept() {
+        for (outcome, word) in [
+            (verify::Outcome::Failed, "failed its check"),
+            (verify::Outcome::NotChecked, "couldn't be checked"),
+        ] {
+            let mut result = json!({});
+            record_check(&mut result, &verified(outcome), true);
+            assert_eq!(result["verify"]["outcome"], json!(outcome));
+            assert!(result["machine_prune_skipped"]
+                .as_str()
+                .unwrap()
+                .contains(word));
+            assert_eq!(
+                result["destination_prune_skipped"],
+                result["machine_prune_skipped"]
+            );
+
+            // Nothing is removed at an SFTP destination, or without a
+            // number, so there's nothing there to have kept back.
+            let mut result = json!({});
+            record_check(&mut result, &verified(outcome), false);
+            assert!(result.get("machine_prune_skipped").is_some());
+            assert!(result.get("destination_prune_skipped").is_none());
+        }
     }
 
     #[test]

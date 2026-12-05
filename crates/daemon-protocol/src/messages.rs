@@ -845,6 +845,13 @@ pub enum Job {
     /// Snapshot a service on the machine. The result is the snapshot's
     /// manifest, with `snapshots_on_machine`: the ids of the service's
     /// snapshots still on the machine after pruning, oldest first.
+    ///
+    /// Daemons that check their backups also add `verify`: how the
+    /// machine's copy was checked before older snapshots were pruned, with
+    /// `outcome` (`passed`, `failed` or `not_checked`), `method` (like
+    /// `gzip -t`) and `message`. Older snapshots are pruned only after one
+    /// that passed; otherwise `machine_prune_skipped` says why they were
+    /// kept. A check that doesn't pass doesn't fail the job.
     Backup {
         service: String,
         reason: String,
@@ -857,11 +864,12 @@ pub enum Job {
     /// failed; the backup itself succeeded).
     ///
     /// Daemons that check their backups also add `duration_ms` (the whole
-    /// job), `snapshots_on_machine` (as on `Backup`) and `verify`, how the
-    /// files sent were checked once they were: `outcome` (`passed`,
-    /// `failed` or `not_checked`), `method` (like `gzip -t`) and `message`.
-    /// A failed check doesn't fail the job, but nothing is removed at the
-    /// destination after it: `destination_prune_skipped` says so.
+    /// job), and `snapshots_on_machine`, `verify` and
+    /// `machine_prune_skipped` as on `Backup`. The backup is sent whatever
+    /// its check found, but older ones at the destination are removed only
+    /// after one that passed; otherwise, when `keep` asked for removals,
+    /// `destination_prune_skipped` says why they were kept. A cancel after
+    /// the upload removes nothing there either.
     BackupTo {
         service: String,
         reason: String,

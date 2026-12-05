@@ -1258,6 +1258,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
         }
 
         Job::Backup { service, reason } => {
+            let started = std::time::Instant::now();
             let managed = managed(&app, &service).await?;
             let strategy = super::backup_ops::strategy_for(&managed).await?;
             let grant = authorize(Operation::Data(DataOp::Snapshot {
@@ -1272,11 +1273,12 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let mut cancel = ctx.cancel.clone();
             let result = app
                 .snapshotter
-                .take(
+                .take_and_hold(
                     &managed,
                     &strategy,
                     &reason,
                     estimate,
+                    &daemon_backup::verify::Before(started + ctx.timeout),
                     &mut cancel,
                     &ctx.progress,
                 )
@@ -1286,10 +1288,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 result
                     .as_ref()
                     .ok()
-                    .map(|m| format!("{} bytes via {}", m.total_bytes, m.strategy))
+                    .map(|(m, _, _)| format!("{} bytes via {}", m.total_bytes, m.strategy))
                     .as_deref(),
             );
-            let mut result = serde_json::to_value(result?).unwrap_or(Value::Null);
+            let (manifest, verified, _busy) = result?;
+            let mut result = serde_json::to_value(manifest).unwrap_or(Value::Null);
+            result["verify"] = json!(verified);
+            if let Some(why) = verified.outcome.kept_older_because() {
+                result["machine_prune_skipped"] = json!(why);
+            }
+            // Listed while the service's lock is still held, so another
+            // backup or restore can't change it in between.
             result["snapshots_on_machine"] =
                 json!(super::backup_ops::snapshots_on_machine(&app, &managed.name));
             Ok(result)
