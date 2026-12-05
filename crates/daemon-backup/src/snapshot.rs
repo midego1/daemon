@@ -1,11 +1,13 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use daemon_jobs::{run_child, ChildOutcome, Failure, Progress};
 use daemon_protocol::ServiceAction;
 use daemon_services::{Lifecycle, ManagedService, RunBy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedMutexGuard};
 
 use crate::retention;
 use crate::strategy::Strategy;
@@ -34,16 +36,76 @@ pub struct ManifestFile {
 pub struct Snapshotter {
     pub backups_dir: PathBuf,
     pub disk_high_water_percent: u8,
+    /// Backups kept per service when a job doesn't say how many.
     pub retention: usize,
+    /// The number a job sent, set with [`Snapshotter::keeping`]. A restore
+    /// prunes only when it has one: a rollback or an older panel's restore
+    /// doesn't know what the machine keeps, so it leaves pruning to the
+    /// next backup, which does.
+    keep: Option<usize>,
+    /// One backup or restore of a service at a time, so a backup finishing
+    /// during a restore can't prune the snapshot being restored.
+    busy: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl Snapshotter {
+    pub fn new(backups_dir: PathBuf, disk_high_water_percent: u8, retention: usize) -> Self {
+        Snapshotter {
+            backups_dir,
+            disk_high_water_percent,
+            retention,
+            keep: None,
+            busy: Arc::default(),
+        }
+    }
+
     /// This snapshotter, keeping `keep` of each service's backups when the
-    /// panel sent a number, and never fewer than [`crate::MIN_KEEP`].
+    /// panel sent a number, between [`crate::MIN_KEEP`] and
+    /// [`crate::MAX_KEEP`].
     pub fn keeping(&self, keep: Option<usize>) -> Snapshotter {
         Snapshotter {
-            retention: keep.map_or(self.retention, |k| k.max(crate::MIN_KEEP)),
+            keep: keep.map(|k| k.clamp(crate::MIN_KEEP, crate::MAX_KEEP)),
             ..self.clone()
+        }
+    }
+
+    /// How many of each service's backups are kept.
+    pub fn kept(&self) -> usize {
+        self.keep.unwrap_or(self.retention)
+    }
+
+    /// Waits until no other backup or restore of the service is running.
+    async fn one_at_a_time(
+        &self,
+        service: &str,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<OwnedMutexGuard<()>, Failure> {
+        let lock = {
+            let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(busy.entry(sanitise(service)).or_default())
+        };
+        if let Ok(guard) = Arc::clone(&lock).try_lock_owned() {
+            return Ok(guard);
+        }
+
+        progress
+            .line(format!(
+                "waiting for another backup or restore of {service} to finish"
+            ))
+            .await;
+        let cancelled = async {
+            // A dropped sender never cancels.
+            if cancel.wait_for(|c| *c).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            guard = lock.lock_owned() => Ok(guard),
+            () = cancelled => Err(Failure::new(
+                "cancelled",
+                format!("cancelled while waiting for another backup or restore of {service}"),
+            )),
         }
     }
 
@@ -73,6 +135,7 @@ impl Snapshotter {
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<Manifest, Failure> {
+        let _busy = self.one_at_a_time(&service.name, cancel, progress).await?;
         let manifest = self
             .take_unpruned(service, strategy, reason, estimate, cancel, progress)
             .await?;
@@ -278,8 +341,13 @@ impl Snapshotter {
         let keep = if pre_deploy {
             crate::PRE_DEPLOY_RETENTION
         } else {
-            self.retention
+            self.kept()
         };
+        if !pre_deploy && self.keep.is_some() {
+            progress
+                .line(format!("keeping the last {keep} backups of {service}"))
+                .await;
+        }
         for old in retention::to_prune(&group, keep) {
             let _ = std::fs::remove_dir_all(self.service_dir(service).join(&old.id));
             progress.line(format!("pruned snapshot {}", old.id)).await;
@@ -295,6 +363,7 @@ impl Snapshotter {
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<(String, Manifest), Failure> {
+        let _busy = self.one_at_a_time(&service.name, cancel, progress).await?;
         let manifest = self
             .list(&service.name)
             .into_iter()
@@ -486,9 +555,12 @@ impl Snapshotter {
             }
         }
 
-        // A failed restore prunes nothing, so it can be tried again; the
-        // next snapshot prunes instead.
-        self.prune(&service.name, "pre-restore", progress).await;
+        // A failed restore prunes nothing, so it can be tried again, and nor
+        // does one that wasn't told what the machine keeps; the next backup
+        // prunes instead.
+        if self.keep.is_some() {
+            self.prune(&service.name, "pre-restore", progress).await;
+        }
 
         Ok((safety.id, manifest))
     }
@@ -667,11 +739,7 @@ mod tests {
         std::fs::write(app.join("index.php"), "<?php echo 1;").unwrap();
         std::fs::write(app.join("node_modules/junk"), "x").unwrap();
 
-        let snapshotter = Snapshotter {
-            backups_dir: dir.path().join("backups"),
-            disk_high_water_percent: 100,
-            retention: 2,
-        };
+        let snapshotter = Snapshotter::new(dir.path().join("backups"), 100, 2);
         let service = ManagedService {
             key: "x:app".into(),
             name: "app".into(),
@@ -732,61 +800,86 @@ mod tests {
         (service, strategy)
     }
 
+    /// An app directory with one file, and a snapshotter keeping 7 by
+    /// default, in a temporary directory.
+    fn setup(
+        contents: &str,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        ManagedService,
+        Strategy,
+        Snapshotter,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("srv/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("index.php"), contents).unwrap();
+        let (service, strategy) = app_service(&app);
+        let snapshotter =
+            Snapshotter::new(dir.path().join("backups"), 100, crate::DEFAULT_RETENTION);
+        (dir, app, service, strategy, snapshotter)
+    }
+
     fn ids(snapshotter: &Snapshotter) -> Vec<String> {
         snapshotter.list("app").into_iter().map(|m| m.id).collect()
     }
 
-    #[test]
-    fn keeps_the_panel_s_number_and_never_fewer_than_two() {
-        let snapshotter = Snapshotter {
-            backups_dir: PathBuf::from("/nonexistent"),
-            disk_high_water_percent: 100,
-            retention: crate::DEFAULT_RETENTION,
-        };
+    /// Stops and starts nothing.
+    struct Refuses;
 
-        assert_eq!(
-            snapshotter.keeping(None).retention,
-            crate::DEFAULT_RETENTION
-        );
-        assert_eq!(snapshotter.keeping(Some(3)).retention, 3);
-        assert_eq!(snapshotter.keeping(Some(30)).retention, 30);
-        assert_eq!(snapshotter.keeping(Some(1)).retention, 2);
-        assert_eq!(snapshotter.keeping(Some(0)).retention, 2);
+    impl Lifecycle for Refuses {
+        async fn act(&self, target: &str, _: ServiceAction) -> daemon_services::Result<()> {
+            Err(daemon_services::ServiceError::Command(format!(
+                "{target} refused"
+            )))
+        }
+        async fn status(
+            &self,
+            target: &str,
+        ) -> daemon_services::Result<daemon_protocol::ServiceStatus> {
+            Err(daemon_services::ServiceError::Command(format!(
+                "{target} refused"
+            )))
+        }
+        async fn logs(&self, _: &str, _: u32) -> daemon_services::Result<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn keeps_the_panel_s_number_between_two_and_ninety() {
+        let snapshotter = Snapshotter::new(PathBuf::from("/nonexistent"), 100, 7);
+
+        assert_eq!(snapshotter.kept(), 7);
+        assert_eq!(snapshotter.keeping(None).kept(), 7);
+        assert_eq!(snapshotter.keeping(Some(3)).kept(), 3);
+        assert_eq!(snapshotter.keeping(Some(30)).kept(), 30);
+        assert_eq!(snapshotter.keeping(Some(1)).kept(), 2);
+        assert_eq!(snapshotter.keeping(Some(0)).kept(), 2);
+        assert_eq!(snapshotter.keeping(Some(90)).kept(), 90);
+        assert_eq!(snapshotter.keeping(Some(91)).kept(), 90);
+        assert_eq!(snapshotter.keeping(Some(usize::MAX)).kept(), 90);
     }
 
     #[tokio::test]
     async fn a_backup_prunes_to_the_number_it_was_sent() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("srv/app");
-        std::fs::create_dir_all(&app).unwrap();
-        std::fs::write(app.join("index.php"), "<?php echo 1;").unwrap();
-        let (service, strategy) = app_service(&app);
-        let snapshotter = Snapshotter {
-            backups_dir: dir.path().join("backups"),
-            disk_high_water_percent: 100,
-            retention: crate::DEFAULT_RETENTION,
-        };
+        let (_dir, _app, service, strategy, snapshotter) = setup("<?php echo 1;");
         let (_tx, mut cancel) = watch::channel(false);
         let progress = progress();
 
-        // Jobs without a number keep the default, as before.
-        for _ in 0..3 {
+        // Jobs without a number keep the default, as before. The pre-deploy
+        // snapshot is kept apart, whatever the number.
+        for reason in [crate::PRE_DEPLOY, "scheduled", "scheduled", "scheduled"] {
             snapshotter
                 .keeping(None)
-                .take(
-                    &service,
-                    &strategy,
-                    "scheduled",
-                    1024,
-                    &mut cancel,
-                    &progress,
-                )
+                .take(&service, &strategy, reason, 1024, &mut cancel, &progress)
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(1100)).await;
         }
         let before = ids(&snapshotter);
-        assert_eq!(before.len(), 3);
+        assert_eq!(before.len(), 4);
 
         let newest = snapshotter
             .keeping(Some(2))
@@ -800,21 +893,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ids(&snapshotter), vec![before[2].clone(), newest.id]);
+        assert_eq!(
+            ids(&snapshotter),
+            vec![before[0].clone(), before[3].clone(), newest.id]
+        );
     }
 
     #[tokio::test]
     async fn the_oldest_kept_snapshot_can_be_restored_at_two() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("srv/app");
-        std::fs::create_dir_all(&app).unwrap();
-        let (service, strategy) = app_service(&app);
-        let snapshotter = Snapshotter {
-            backups_dir: dir.path().join("backups"),
-            disk_high_water_percent: 100,
-            retention: crate::DEFAULT_RETENTION,
-        }
-        .keeping(Some(2));
+        let (_dir, app, service, strategy, snapshotter) = setup("");
+        let snapshotter = snapshotter.keeping(Some(2));
         let (_tx, mut cancel) = watch::channel(false);
         let progress = progress();
 
@@ -859,5 +947,145 @@ mod tests {
         // Pruned only after it was read: the restored one goes, the newer
         // backup and the pre-restore snapshot stay.
         assert_eq!(ids(&snapshotter), vec![taken[1].clone(), safety]);
+    }
+
+    #[tokio::test]
+    async fn a_restore_without_a_number_prunes_nothing() {
+        // A rollback sends no number. The machine keeps more than the
+        // daemon's default (2 here, standing in for 7 against 14), and the
+        // restore must not cut it back.
+        let (dir, _app, service, strategy, _) = setup("one");
+        let snapshotter = Snapshotter::new(dir.path().join("backups"), 100, 2);
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        let mut taken = Vec::new();
+        for reason in ["manual", "scheduled", "weekly"] {
+            taken.push(
+                snapshotter
+                    .keeping(Some(3))
+                    .take(&service, &strategy, reason, 1024, &mut cancel, &progress)
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+
+        let (safety, _) = snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &taken[0],
+                &daemon_services::systemd::SystemdAdapter::default(),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+
+        let mut kept = ids(&snapshotter);
+        kept.sort();
+        taken.push(safety);
+        taken.sort();
+        assert_eq!(kept, taken);
+    }
+
+    #[tokio::test]
+    async fn a_failed_restore_prunes_nothing() {
+        let (_dir, _app, mut service, strategy, snapshotter) = setup("one");
+        // A container's files go back while it's stopped; this one won't stop.
+        service.run_by = RunBy::Docker {
+            container: "app".into(),
+        };
+        let snapshotter = snapshotter.keeping(Some(2));
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        let mut taken = Vec::new();
+        for reason in ["manual", "scheduled"] {
+            taken.push(
+                snapshotter
+                    .take(&service, &strategy, reason, 1024, &mut cancel, &progress)
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+
+        let failure = snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &taken[0],
+                &Refuses,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(failure.phase, "restore");
+        // Both backups and the pre-restore snapshot are still there, so the
+        // restore can be tried again.
+        let kept = ids(&snapshotter);
+        assert_eq!(kept.len(), 3);
+        assert!(taken.iter().all(|id| kept.contains(id)));
+    }
+
+    #[tokio::test]
+    async fn a_backup_waits_for_a_restore_of_the_same_service() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let progress = progress();
+        let (_restore_tx, mut restore_cancel) = watch::channel(false);
+
+        // Stands in for a restore that's running.
+        let restoring = snapshotter
+            .one_at_a_time("app", &mut restore_cancel, &progress)
+            .await
+            .unwrap();
+
+        // A job's own number gives a copy; it still waits on the same lock.
+        let keeping = snapshotter.keeping(Some(2));
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut backup = std::pin::pin!(keeping.take(
+            &service,
+            &strategy,
+            "scheduled",
+            1024,
+            &mut cancel,
+            &progress
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut backup)
+                .await
+                .is_err(),
+            "the backup should wait"
+        );
+        assert!(ids(&snapshotter).is_empty());
+
+        drop(restoring);
+        backup.await.unwrap();
+        assert_eq!(ids(&snapshotter).len(), 1);
+
+        // Cancelling a job that's waiting stops it waiting.
+        let _restoring = snapshotter
+            .one_at_a_time("app", &mut restore_cancel, &progress)
+            .await
+            .unwrap();
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        cancel_tx.send(true).unwrap();
+        let failure = snapshotter
+            .take(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.phase, "cancelled");
+        assert_eq!(ids(&snapshotter).len(), 1);
     }
 }

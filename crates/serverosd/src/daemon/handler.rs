@@ -212,8 +212,21 @@ async fn lifecycle(
     }
 }
 
+/// For the actions log: how many backups of the service the machine keeps,
+/// when the panel said.
+fn kept_note(app: &App, keep: Option<usize>) -> String {
+    if keep.is_none() {
+        return String::new();
+    }
+    format!(
+        ", keeping the last {}",
+        app.snapshotter.keeping(keep).kept()
+    )
+}
+
 /// Put a snapshot back, stopping and starting the service the way its
-/// manager does where the strategy needs it.
+/// manager does where the strategy needs it. With no `keep` (a rollback, or
+/// a panel that predates it) nothing is pruned afterwards.
 async fn restore_one(
     app: &App,
     ctx: &JobContext,
@@ -1305,7 +1318,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     .as_ref()
                     .ok()
                     .and_then(|v| v["location"].as_str())
-                    .map(|l| format!("sent to {l}"))
+                    .map(|l| format!("sent to {l}{}", kept_note(&app, keep)))
                     .as_deref(),
             );
             result
@@ -1346,7 +1359,9 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 result
                     .as_ref()
                     .ok()
-                    .map(|(safety, _)| format!("pre-restore snapshot {safety}"))
+                    .map(|(safety, _)| {
+                        format!("pre-restore snapshot {safety}{}", kept_note(&app, keep))
+                    })
                     .as_deref(),
             );
             let (safety, restored) = result?;
