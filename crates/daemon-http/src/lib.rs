@@ -136,6 +136,18 @@ impl Client {
         self.request("GET", url, &[], None).await
     }
 
+    pub async fn get_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Response, HttpError> {
+        self.request("GET", url, headers, None).await
+    }
+
+    pub async fn delete(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response, HttpError> {
+        self.request("DELETE", url, headers, None).await
+    }
+
     pub async fn post_json<T: serde::Serialize>(
         &self,
         url: &str,
