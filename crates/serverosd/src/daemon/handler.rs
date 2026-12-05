@@ -1288,15 +1288,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 result
                     .as_ref()
                     .ok()
-                    .map(|(m, _, _)| format!("{} bytes via {}", m.total_bytes, m.strategy))
+                    .map(|h| {
+                        format!(
+                            "{} bytes via {}",
+                            h.manifest.total_bytes, h.manifest.strategy
+                        )
+                    })
                     .as_deref(),
             );
-            let (manifest, verified, _busy) = result?;
-            let mut result = serde_json::to_value(manifest).unwrap_or(Value::Null);
-            result["verify"] = json!(verified);
-            if let Some(why) = verified.outcome.kept_older_because() {
-                result["machine_prune_skipped"] = json!(why);
-            }
+            let held = result?;
+            let mut result = serde_json::to_value(&held.manifest).unwrap_or(Value::Null);
+            super::backup_ops::record_check(&mut result, &held.verified, held.kept_good.as_deref());
             // Listed while the service's lock is still held, so another
             // backup or restore can't change it in between.
             result["snapshots_on_machine"] =

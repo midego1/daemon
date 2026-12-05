@@ -5,9 +5,11 @@
 //! finished; a Redis or Valkey RDB file has to start and end the way the
 //! format says. Nothing is restored and nothing is changed.
 //!
-//! Older backups, on the machine and at the destination, are pruned only
-//! after a backup that passed: one that failed, or couldn't be checked,
-//! never pushes out one that may be the last good copy.
+//! Each backup's outcome is kept in its manifest. Pruning, on the machine
+//! and at the destination, keeps the number as always but never removes
+//! the newest backup that passed: backups that fail, or can't be checked,
+//! never push out the last good copy, and hold at most one more than the
+//! number.
 
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -15,7 +17,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use daemon_jobs::{run_child, ChildOutcome, Failure, Progress};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::snapshot::Manifest;
@@ -34,7 +36,7 @@ pub const MYSQLDUMP_END: &str = "-- Dump completed";
 /// Below this, there's no time left in the job to run `gzip -t`.
 const LEAST_TIME: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Every file was checked and is whole.
@@ -44,20 +46,6 @@ pub enum Outcome {
     /// A file couldn't be checked, or there's no check for its kind. Says
     /// nothing either way about the backup.
     NotChecked,
-}
-
-impl Outcome {
-    /// Why older backups were kept after a backup with this outcome, or
-    /// None when it passed and they could be pruned.
-    pub fn kept_older_because(self) -> Option<&'static str> {
-        match self {
-            Outcome::Passed => None,
-            Outcome::Failed => Some("the new backup failed its check, so the older ones were kept"),
-            Outcome::NotChecked => {
-                Some("the new backup couldn't be checked, so the older ones were kept")
-            }
-        }
-    }
 }
 
 /// How a backup's check went, for the job's result.
@@ -331,6 +319,7 @@ mod tests {
             total_bytes: 0,
             uploaded_to: None,
             machine: None,
+            checked: None,
         }
     }
 
@@ -551,19 +540,6 @@ mod tests {
             verified.message,
             "a.sql passed pg_dumpall end marker; b.gz couldn't be checked: gzip -t timed out; c.gz failed gzip -t: gzip exited 1"
         );
-    }
-
-    #[test]
-    fn only_a_backup_that_passed_lets_older_ones_go() {
-        assert_eq!(Outcome::Passed.kept_older_because(), None);
-        assert!(Outcome::Failed
-            .kept_older_because()
-            .unwrap()
-            .contains("failed its check"));
-        assert!(Outcome::NotChecked
-            .kept_older_because()
-            .unwrap()
-            .contains("couldn't be checked"));
     }
 
     #[test]

@@ -849,9 +849,11 @@ pub enum Job {
     /// Daemons that check their backups also add `verify`: how the
     /// machine's copy was checked before older snapshots were pruned, with
     /// `outcome` (`passed`, `failed` or `not_checked`), `method` (like
-    /// `gzip -t`) and `message`. Older snapshots are pruned only after one
-    /// that passed; otherwise `machine_prune_skipped` says why they were
-    /// kept. A check that doesn't pass doesn't fail the job.
+    /// `gzip -t`) and `message`; the manifest records it as `checked`.
+    /// Pruning keeps the number but never removes the newest snapshot that
+    /// passed (or predates checks), so there's at most one more; when that
+    /// one was kept beyond the number, `kept_last_good` is its id. A check
+    /// that doesn't pass doesn't fail the job.
     Backup {
         service: String,
         reason: String,
@@ -864,12 +866,13 @@ pub enum Job {
     /// failed; the backup itself succeeded).
     ///
     /// Daemons that check their backups also add `duration_ms` (the whole
-    /// job), and `snapshots_on_machine`, `verify` and
-    /// `machine_prune_skipped` as on `Backup`. The backup is sent whatever
-    /// its check found, but older ones at the destination are removed only
-    /// after one that passed; otherwise, when `keep` asked for removals,
-    /// `destination_prune_skipped` says why they were kept. A cancel after
-    /// the upload removes nothing there either.
+    /// job), and `snapshots_on_machine`, `verify` and `kept_last_good` as
+    /// on `Backup`. The backup is sent whatever its check found. At the
+    /// destination the same rule holds: the newest backup there that
+    /// passed is never removed, and `kept_last_good_at_destination` is its
+    /// id when it was kept beyond the number. A cancel during the upload
+    /// ends the job cancelled once it's sent, before anything is removed
+    /// there.
     BackupTo {
         service: String,
         reason: String,

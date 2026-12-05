@@ -11,6 +11,7 @@ use daemon_protocol::BackupDestination;
 use daemon_services::ManagedService;
 use serde_json::{json, Value};
 use tokio::process::Command;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use super::app::App;
@@ -84,7 +85,7 @@ pub async fn backup_to(
     // the destination. The service's lock is held through the upload, so
     // another backup or restore of it can't prune this snapshot while it's
     // being sent.
-    let (mut manifest, verified, _busy) = app
+    let held = app
         .snapshotter
         .keeping(keep)
         .take_and_hold(
@@ -97,6 +98,7 @@ pub async fn backup_to(
             &ctx.progress,
         )
         .await?;
+    let (mut manifest, verified, _busy) = (held.manifest, held.verified, held.busy);
     let dir = app
         .snapshotter
         .service_dir(&service.name)
@@ -179,23 +181,15 @@ pub async fn backup_to(
         }
     };
 
-    // The upload doesn't watch for a cancel; one that came during it stops
-    // the job here, before anything is removed at the destination.
-    if *cancel.borrow() {
-        let what = format!("cancelled after the backup was sent to {location}");
-        return Err(Failure::new(
-            "cancelled",
-            format!("{what}; nothing older was removed there"),
-        ));
-    }
-    record_check(&mut result, &verified, keep.is_some() && s3.is_some());
+    stop_if_cancelled(&cancel, &location)?;
+    record_check(&mut result, &verified, held.kept_good.as_deref());
 
     if let Some((target, bucket)) = s3 {
         // With the panel's number, the oldest of this machine's backups of
-        // the service beyond it go from the bucket too. A panel that doesn't
-        // send one never asked for that, so nothing is removed; nor is
-        // anything after a backup that didn't pass its check.
-        if keep.is_some() && verified.outcome == verify::Outcome::Passed {
+        // the service beyond it go from the bucket too, but never the newest
+        // that passed its check. A panel that doesn't send one never asked
+        // for that, so nothing is removed.
+        if keep.is_some() {
             ctx.progress.phase("prune", Some(98)).await;
         }
         let ledger = Removals {
@@ -221,6 +215,9 @@ pub async fn backup_to(
                     ctx.progress.line(format!("left {left}")).await;
                 }
                 result["removed_at_destination"] = json!(pruned.removed);
+                if let Some(good) = pruned.kept_good {
+                    result["kept_last_good_at_destination"] = json!(good);
+                }
             }
             // The backup is there; the next one tries again.
             Some(Err(e)) => {
@@ -275,17 +272,27 @@ impl Ledger for Removals<'_> {
     }
 }
 
-/// How the backup's check went, and, when it didn't pass, that older
-/// backups were kept: on the machine always, at the destination when the
-/// job asked for some to be removed there.
-fn record_check(result: &mut Value, verified: &verify::Verified, prunes_destination: bool) {
+/// How the backup's check went, and the newest backup that passed when
+/// it was kept beyond the number on the machine because none after it did.
+pub fn record_check(result: &mut Value, verified: &verify::Verified, kept_good: Option<&str>) {
     result["verify"] = json!(verified);
-    if let Some(why) = verified.outcome.kept_older_because() {
-        result["machine_prune_skipped"] = json!(why);
-        if prunes_destination {
-            result["destination_prune_skipped"] = json!(why);
-        }
+    if let Some(good) = kept_good {
+        result["kept_last_good"] = json!(good);
     }
+}
+
+/// The upload doesn't watch for a cancel; one that came during it stops
+/// the job after it, before anything is removed at the destination. The
+/// job ends cancelled, and says the backup is there.
+fn stop_if_cancelled(cancel: &watch::Receiver<bool>, location: &str) -> Result<(), Failure> {
+    if !*cancel.borrow() {
+        return Ok(());
+    }
+    let what = format!("cancelled after the backup was sent to {location}");
+    Err(Failure::new(
+        "cancelled",
+        format!("{what}; nothing older was removed there"),
+    ))
 }
 
 /// The ids of the service's snapshots still on the machine, oldest first,
@@ -1133,9 +1140,9 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_that_passed_says_how_and_nothing_was_kept_back() {
+    fn the_result_says_how_the_check_went_and_what_was_kept_for_it() {
         let mut result = json!({"snapshot": "1-manual"});
-        record_check(&mut result, &verified(verify::Outcome::Passed), true);
+        record_check(&mut result, &verified(verify::Outcome::Passed), None);
         assert_eq!(
             result,
             json!({
@@ -1143,33 +1150,30 @@ mod tests {
                 "verify": {"outcome": "passed", "method": "gzip -t", "message": "files.tar.gz passed gzip -t"},
             })
         );
+
+        let mut result = json!({});
+        record_check(
+            &mut result,
+            &verified(verify::Outcome::NotChecked),
+            Some("1-manual"),
+        );
+        assert_eq!(result["verify"]["outcome"], "not_checked");
+        assert_eq!(result["kept_last_good"], "1-manual");
     }
 
     #[test]
-    fn a_backup_that_didnt_pass_says_the_older_ones_were_kept() {
-        for (outcome, word) in [
-            (verify::Outcome::Failed, "failed its check"),
-            (verify::Outcome::NotChecked, "couldn't be checked"),
-        ] {
-            let mut result = json!({});
-            record_check(&mut result, &verified(outcome), true);
-            assert_eq!(result["verify"]["outcome"], json!(outcome));
-            assert!(result["machine_prune_skipped"]
-                .as_str()
-                .unwrap()
-                .contains(word));
-            assert_eq!(
-                result["destination_prune_skipped"],
-                result["machine_prune_skipped"]
-            );
+    fn a_cancel_during_the_upload_stops_the_job_before_the_destination_is_pruned() {
+        let (tx, cancel) = tokio::sync::watch::channel(false);
+        assert!(stop_if_cancelled(&cancel, "s3://b/acme/db/1-manual").is_ok());
 
-            // Nothing is removed at an SFTP destination, or without a
-            // number, so there's nothing there to have kept back.
-            let mut result = json!({});
-            record_check(&mut result, &verified(outcome), false);
-            assert!(result.get("machine_prune_skipped").is_some());
-            assert!(result.get("destination_prune_skipped").is_none());
-        }
+        tx.send(true).unwrap();
+        let stopped = stop_if_cancelled(&cancel, "s3://b/acme/db/1-manual").unwrap_err();
+        // The runner reports a "cancelled" failure as a cancelled job.
+        assert_eq!(stopped.phase, "cancelled");
+        assert_eq!(
+            stopped.message,
+            "cancelled after the backup was sent to s3://b/acme/db/1-manual; nothing older was removed there"
+        );
     }
 
     #[test]

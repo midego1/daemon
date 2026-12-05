@@ -5,8 +5,9 @@
 //! snapshots, directly under the service's own folder at the job's prefix,
 //! whose manifest names this machine, that service and that snapshot; and
 //! of those, only the files the manifest lists and the manifest itself.
-//! The backup just uploaded is never removed, and nothing is when the job
-//! doesn't say how many to keep.
+//! The backup just uploaded is never removed, nor the newest one that
+//! passed its check when the ones after it didn't, and nothing is when the
+//! job doesn't say how many to keep.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -57,6 +58,9 @@ pub struct Pruned {
     /// Folders that looked like old backups but that this machine didn't
     /// upload for this service, or can't tell, with why.
     pub left: Vec<String>,
+    /// The newest backup that passed its check, kept beyond the number
+    /// because none after it did.
+    pub kept_good: Option<String>,
 }
 
 /// Where a service's backups go at a destination: under the prefix, in a
@@ -111,6 +115,9 @@ struct Own {
     /// Whether every file its manifest lists is there: one an earlier pass
     /// cut short isn't a backup to count as kept.
     whole: bool,
+    /// Whether it passed its check, or was uploaded before backups were
+    /// checked: whether it can stand in for the ones removed after it.
+    good: bool,
 }
 
 /// The keys of a snapshot folder this machine uploaded for `service`, from
@@ -152,13 +159,16 @@ fn own_keys(
     let whole = files.iter().all(|k| listed.contains(k));
     let mut keys: Vec<String> = files.into_iter().filter(|k| listed.contains(k)).collect();
     keys.push(manifest_key);
-    Ok(Own { keys, whole })
+    Ok(Own {
+        keys,
+        whole,
+        good: manifest.good(),
+    })
 }
 
-/// After an upload: with the job's `keep`, and when the backup just sent
-/// passed its check, [`prune`]. Without a number, or after a backup that
-/// failed its check or couldn't be checked (so it can't stand in for one
-/// removed), nothing is listed or removed, and None.
+/// After an upload: with the job's `keep`, [`prune_after`] the backup
+/// just sent, which `checked` says how its check went. Without a number,
+/// nothing is listed or removed, and None.
 #[allow(clippy::too_many_arguments)]
 pub async fn after_upload<S: ObjectStore + Sync, L: Ledger + Sync>(
     store: &S,
@@ -171,18 +181,22 @@ pub async fn after_upload<S: ObjectStore + Sync, L: Ledger + Sync>(
     checked: Outcome,
 ) -> Option<Result<Pruned, Failure>> {
     let keep = keep?;
-    if checked != Outcome::Passed {
-        return None;
-    }
-    Some(prune(store, ledger, machine, service, base, current, keep).await)
+    Some(
+        prune_after(
+            store,
+            ledger,
+            machine,
+            service,
+            base,
+            current,
+            keep,
+            checked == Outcome::Passed,
+        )
+        .await,
+    )
 }
 
-/// Removes the oldest of `service`'s backups this `machine` uploaded under
-/// `base` (its folder at the destination, from [`object_base`] with no
-/// snapshot) beyond `keep`, counting `current` as one kept whether the
-/// listing shows it yet or not, and never removing it. Each snapshot's
-/// files go first and its manifest last, so one cut short is found and
-/// finished the next time.
+/// [`prune_after`] a backup that passed its check.
 pub async fn prune<S: ObjectStore + Sync, L: Ledger + Sync>(
     store: &S,
     ledger: &L,
@@ -191,6 +205,31 @@ pub async fn prune<S: ObjectStore + Sync, L: Ledger + Sync>(
     base: &str,
     current: &str,
     keep: usize,
+) -> Result<Pruned, Failure> {
+    prune_after(store, ledger, machine, service, base, current, keep, true).await
+}
+
+/// Removes the oldest of `service`'s backups this `machine` uploaded under
+/// `base` (its folder at the destination, from [`object_base`] with no
+/// snapshot) beyond `keep`, counting `current` as one kept whether the
+/// listing shows it yet or not, and never removing it. Each snapshot's
+/// files go first and its manifest last, so one cut short is found and
+/// finished the next time.
+///
+/// Unless `current` passed its check, or one within the number did, the
+/// newest one beyond it that passed (or predates checks) is kept too, so
+/// backups that don't pass never push out the last good one, and there's
+/// at most one more than the number.
+#[allow(clippy::too_many_arguments)]
+pub async fn prune_after<S: ObjectStore + Sync, L: Ledger + Sync>(
+    store: &S,
+    ledger: &L,
+    machine: &str,
+    service: &str,
+    base: &str,
+    current: &str,
+    keep: usize,
+    current_passed: bool,
 ) -> Result<Pruned, Failure> {
     let keep = keep.clamp(crate::MIN_KEEP, crate::MAX_KEEP);
     let folder = format!("{base}/");
@@ -202,13 +241,21 @@ pub async fn prune<S: ObjectStore + Sync, L: Ledger + Sync>(
     // sharing the prefix, or services whose names give the same folder,
     // don't crowd them out, and aren't removed.
     let mut kept = 1;
+    let mut want_good = !current_passed;
     let mut old = Vec::new();
     for id in candidates(&listed, &folder, current) {
         let dir = format!("{folder}{id}/");
         let manifest = store.get(&format!("{dir}manifest.json")).await?;
         match own_keys(&manifest, machine, service, &id, &dir, &listed) {
             Err(why) => pruned.left.push(format!("{dir}: {why}")),
-            Ok(own) if own.whole && kept < keep => kept += 1,
+            Ok(own) if own.whole && kept < keep => {
+                kept += 1;
+                want_good &= !own.good;
+            }
+            Ok(own) if own.whole && own.good && want_good => {
+                want_good = false;
+                pruned.kept_good = Some(id);
+            }
             Ok(own) => old.push((id, own.keys)),
         }
     }
@@ -264,6 +311,19 @@ mod tests {
             id: &str,
             files: &[&str],
         ) {
+            self.backup_checked(machine, base, service, id, files, None);
+        }
+
+        /// A backup whose check went as `checked`, or from before checks.
+        fn backup_checked(
+            &self,
+            machine: Option<&str>,
+            base: &str,
+            service: &str,
+            id: &str,
+            files: &[&str],
+            checked: Option<Outcome>,
+        ) {
             let manifest = Manifest {
                 service: service.into(),
                 id: id.into(),
@@ -281,6 +341,7 @@ mod tests {
                 total_bytes: files.len() as u64,
                 uploaded_to: Some(format!("s3://bucket/{base}/{id}")),
                 machine: machine.map(String::from),
+                checked,
             };
             for name in files {
                 self.put(&format!("{base}/{id}/{name}"), "data");
@@ -751,41 +812,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_backup_that_passed_its_check_pushes_older_ones_out() {
-        let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
+    async fn backups_that_dont_pass_never_push_out_the_newest_good_one() {
+        let s3 = FakeS3::default();
         let ledger = Lines::default();
-
-        for checked in [Outcome::Failed, Outcome::NotChecked] {
-            let pruned = after_upload(
-                &s3,
-                &ledger,
-                "m1",
-                "postgres",
+        let upload = |id: &'static str, checked: Outcome| {
+            s3.backup_checked(
+                Some("m1"),
                 BASE,
-                "300-scheduled",
-                Some(2),
-                checked,
-            )
-            .await;
+                "postgres",
+                id,
+                &["postgres.sql"],
+                Some(checked),
+            );
+            after_upload(&s3, &ledger, "m1", "postgres", BASE, id, Some(2), checked)
+        };
+        let snapshots = || {
+            let mut ids: Vec<String> = s3
+                .keys()
+                .iter()
+                .filter_map(|k| k.strip_suffix("/manifest.json"))
+                .filter_map(|k| k.rsplit('/').next())
+                .map(String::from)
+                .collect();
+            ids.sort();
+            ids
+        };
 
-            assert!(pruned.is_none(), "{checked:?}");
-            assert_eq!(*s3.reads.lock().unwrap(), 0);
-            assert!(s3.deleted.lock().unwrap().is_empty());
-            assert!(ledger.lines.lock().unwrap().is_empty());
+        upload("100-scheduled", Outcome::Passed).await;
+        let pruned = upload("200-scheduled", Outcome::Failed).await;
+        assert_eq!(pruned.unwrap().unwrap(), Pruned::default());
+
+        for (id, checked, gone) in [
+            ("300-scheduled", Outcome::NotChecked, None),
+            ("400-scheduled", Outcome::Failed, Some("200-scheduled")),
+            ("500-scheduled", Outcome::NotChecked, Some("300-scheduled")),
+        ] {
+            let pruned = upload(id, checked).await.unwrap().unwrap();
+            assert_eq!(pruned.kept_good.as_deref(), Some("100-scheduled"), "{id}");
+            assert_eq!(
+                pruned.removed,
+                gone.into_iter().map(String::from).collect::<Vec<_>>()
+            );
+            let left = snapshots();
+            assert_eq!(left.len(), 3, "at most one more than the number: {left:?}");
+            assert_eq!(left[0], "100-scheduled");
         }
 
-        let pruned = after_upload(
-            &s3,
-            &ledger,
-            "m1",
-            "postgres",
-            BASE,
-            "300-scheduled",
-            Some(2),
-            Outcome::Passed,
-        )
-        .await;
-        assert_eq!(pruned.unwrap().unwrap().removed, vec!["100-scheduled"]);
+        // One that passed lets the old good one go, back to the number.
+        let pruned = upload("600-scheduled", Outcome::Passed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pruned.kept_good, None);
+        assert_eq!(pruned.removed, vec!["100-scheduled", "400-scheduled"]);
+        assert_eq!(snapshots(), vec!["500-scheduled", "600-scheduled"]);
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ use tokio::sync::{watch, OwnedMutexGuard};
 
 use crate::retention;
 use crate::strategy::Strategy;
-use crate::verify::{Check, Verified};
+use crate::verify::{Check, Outcome, Verified};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
@@ -29,6 +29,31 @@ pub struct Manifest {
     /// snapshots never uploaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// How its check went, when it was taken as a backup that's checked.
+    /// None before backups were checked, and on snapshots never checked
+    /// (before a deploy or a restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Outcome>,
+}
+
+impl Manifest {
+    /// Whether it can stand in for the backups pruned after it: it passed
+    /// its check, or it was never checked at all. One that failed, or
+    /// couldn't be checked, can't.
+    pub fn good(&self) -> bool {
+        matches!(self.checked, None | Some(Outcome::Passed))
+    }
+}
+
+/// A backup just taken and checked, with the service's lock.
+pub struct Held {
+    pub manifest: Manifest,
+    pub verified: Verified,
+    /// The newest snapshot that passed its check, kept beyond the number
+    /// because none after it passed.
+    pub kept_good: Option<String>,
+    /// Dropping it lets other backups and restores of the service run.
+    pub busy: OwnedMutexGuard<()>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,14 +183,15 @@ impl Snapshotter {
         Ok(manifest)
     }
 
-    /// Takes a snapshot and checks it with `check` before pruning: older
-    /// snapshots are pruned only when it passed, so one that's damaged, or
-    /// couldn't be checked, never pushes out the last good one. A cancel
-    /// during the check stops there, with nothing pruned.
+    /// Takes a snapshot and checks it with `check` before pruning, which
+    /// keeps the number as always but never removes the newest snapshot
+    /// that passed: one that's damaged, or couldn't be checked, never
+    /// pushes out the last good one, and there's at most one more than the
+    /// number. A cancel during the check stops there, with nothing pruned.
     ///
     /// Gives back the service's lock too, so no other backup or restore of
     /// the service can prune the snapshot while the caller still uses it
-    /// (to upload it, say). Dropping the guard lets them run.
+    /// (to upload it, say).
     #[allow(clippy::too_many_arguments)]
     pub async fn take_and_hold<C: Check>(
         &self,
@@ -176,9 +202,9 @@ impl Snapshotter {
         check: &C,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
-    ) -> Result<(Manifest, Verified, OwnedMutexGuard<()>), Failure> {
+    ) -> Result<Held, Failure> {
         let busy = self.one_at_a_time(&service.name, cancel, progress).await?;
-        let manifest = self
+        let mut manifest = self
             .take_unpruned(service, strategy, reason, estimate, cancel, progress)
             .await?;
 
@@ -186,14 +212,22 @@ impl Snapshotter {
         let dir = self.service_dir(&service.name).join(&manifest.id);
         let verified = check.check(&dir, &manifest, cancel, progress).await?;
         progress.line(format!("check: {}", verified.message)).await;
-        match verified.outcome.kept_older_because() {
-            None => {
-                self.prune(&service.name, reason, self.kept(), progress)
-                    .await
-            }
-            Some(why) => progress.line(why).await,
-        }
-        Ok((manifest, verified, busy))
+        manifest.checked = Some(verified.outcome);
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+        )
+        .map_err(|e| Failure::new("record", e.to_string()))?;
+
+        let kept_good = self
+            .prune(&service.name, reason, self.kept(), progress)
+            .await;
+        Ok(Held {
+            manifest,
+            verified,
+            kept_good,
+            busy,
+        })
     }
 
     /// Takes a snapshot without removing old ones, for a restore, which
@@ -372,6 +406,7 @@ impl Snapshotter {
             total_bytes: total,
             uploaded_to: None,
             machine: None,
+            checked: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -385,7 +420,16 @@ impl Snapshotter {
     /// Removes the oldest of the service's snapshots beyond what's kept of
     /// the group a snapshot taken for `reason` belongs to: `backups` for
     /// backups, a fixed number for pre-deploy snapshots.
-    async fn prune(&self, service: &str, reason: &str, backups: usize, progress: &Progress) {
+    ///
+    /// The newest snapshot that passed its check is never removed, so it
+    /// can be one more; its id when it was kept that way.
+    async fn prune(
+        &self,
+        service: &str,
+        reason: &str,
+        backups: usize,
+        progress: &Progress,
+    ) -> Option<String> {
         progress.phase("prune", Some(95)).await;
         // Pre-deploy snapshots and everything else are kept separately.
         let pre_deploy = reason == crate::PRE_DEPLOY;
@@ -404,10 +448,19 @@ impl Snapshotter {
                 .line(format!("keeping the last {keep} backups of {service}"))
                 .await;
         }
-        for old in retention::to_prune(&group, keep) {
+        let pruning = retention::to_prune(&group, keep);
+        for old in &pruning.remove {
             let _ = std::fs::remove_dir_all(self.service_dir(service).join(&old.id));
             progress.line(format!("pruned snapshot {}", old.id)).await;
         }
+        if let Some(good) = &pruning.kept_good {
+            progress
+                .line(format!(
+                    "kept {good} beyond the last {keep}: it's the newest backup of {service} that passed its check"
+                ))
+                .await;
+        }
+        pruning.kept_good
     }
 
     pub async fn restore<L: Lifecycle>(
@@ -1098,7 +1151,7 @@ mod tests {
         let (_restore_tx, mut restore_cancel) = watch::channel(false);
 
         // A backup that's still being uploaded holds the service's lock.
-        let (_, _, uploading) = snapshotter
+        let uploading = snapshotter
             .take_and_hold(
                 &service,
                 &strategy,
@@ -1266,6 +1319,7 @@ mod tests {
                 total_bytes: 0,
                 uploaded_to: None,
                 machine: None,
+                checked: None,
             };
             std::fs::write(
                 dir.join("manifest.json"),
@@ -1329,7 +1383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_backup_that_passed_its_check_prunes_older_ones() {
+    async fn backups_that_dont_pass_never_push_out_the_newest_good_one() {
         let (_dir, _app, service, strategy, snapshotter) = setup("one");
         let keeping = snapshotter.keeping(Some(2));
         let (_tx, mut cancel) = watch::channel(false);
@@ -1340,7 +1394,7 @@ mod tests {
                 (service.clone(), strategy.clone(), progress.clone());
             let mut cancel = cancel.clone();
             async move {
-                let (manifest, verified, _) = keeping
+                let held = keeping
                     .take_and_hold(
                         &service,
                         &strategy,
@@ -1352,31 +1406,54 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert_eq!(verified.outcome, outcome);
+                assert_eq!(held.verified.outcome, outcome);
+                assert_eq!(held.manifest.checked, Some(outcome));
                 tokio::time::sleep(Duration::from_millis(1100)).await;
-                manifest.id
+                (held.manifest.id, held.kept_good)
             }
         };
 
-        let first = take("first", Outcome::Passed).await;
-        take("second", Outcome::Passed).await;
+        take("first", Outcome::Passed).await;
+        let (good, _) = take("second", Outcome::Passed).await;
         take("damaged", Outcome::Failed).await;
         assert_eq!(
             ids(&snapshotter).len(),
-            3,
-            "a damaged one pushes nothing out"
-        );
-        assert!(ids(&snapshotter).contains(&first));
-        take("unchecked", Outcome::NotChecked).await;
-        assert_eq!(
-            ids(&snapshotter).len(),
-            4,
-            "nor does one that couldn't be checked"
+            2,
+            "the number, with a good one in it"
         );
 
-        take("whole", Outcome::Passed).await;
+        // From here none within the number passed: the newest good one
+        // stays, one beyond it, and no more however many follow.
+        for (reason, outcome) in [
+            ("unchecked", Outcome::NotChecked),
+            ("damagedagain", Outcome::Failed),
+            ("uncheckedtoo", Outcome::NotChecked),
+        ] {
+            let (_, kept_good) = take(reason, outcome).await;
+            assert_eq!(kept_good.as_deref(), Some(good.as_str()));
+            let on_disk = ids(&snapshotter);
+            assert_eq!(on_disk.len(), 3, "{on_disk:?}");
+            assert_eq!(on_disk[0], good);
+        }
+        // What each check found is in its manifest on the machine.
+        let checked: Vec<Option<Outcome>> = snapshotter
+            .list("app")
+            .into_iter()
+            .map(|m| m.checked)
+            .collect();
+        assert_eq!(
+            checked,
+            vec![
+                Some(Outcome::Passed),
+                Some(Outcome::Failed),
+                Some(Outcome::NotChecked)
+            ]
+        );
+
+        let (_, kept_good) = take("whole", Outcome::Passed).await;
+        assert_eq!(kept_good, None);
         assert_eq!(ids(&snapshotter).len(), 2);
-        assert!(!ids(&snapshotter).contains(&first));
+        assert!(!ids(&snapshotter).contains(&good));
 
         // A cancel during the check stops the job before anything is pruned.
         let failure = keeping
@@ -1390,7 +1467,8 @@ mod tests {
                 &progress,
             )
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert_eq!(failure.phase, "cancelled");
         assert_eq!(ids(&snapshotter).len(), 3);
     }
@@ -1400,7 +1478,7 @@ mod tests {
         let (_dir, _app, service, strategy, snapshotter) = setup("one");
         let (_tx, mut cancel) = watch::channel(false);
 
-        let (_, verified, _) = snapshotter
+        let held = snapshotter
             .take_and_hold(
                 &service,
                 &strategy,
@@ -1413,7 +1491,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(verified.outcome, Outcome::Passed, "{}", verified.message);
-        assert_eq!(verified.method, "gzip -t");
+        assert_eq!(
+            held.verified.outcome,
+            Outcome::Passed,
+            "{}",
+            held.verified.message
+        );
+        assert_eq!(held.verified.method, "gzip -t");
     }
 }
