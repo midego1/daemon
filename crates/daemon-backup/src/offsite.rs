@@ -15,6 +15,7 @@ use daemon_capability::uploads::{is_file_name, is_snapshot_id, service_folder};
 use daemon_jobs::Failure;
 
 use crate::snapshot::Manifest;
+use crate::verify::Outcome;
 
 /// Where a destination keeps its objects, as much as retention needs.
 pub trait ObjectStore {
@@ -154,8 +155,9 @@ fn own_keys(
     Ok(Own { keys, whole })
 }
 
-/// After an upload: with the job's `keep`, [`prune`]; without one, nothing
-/// is listed or removed, and None.
+/// After an upload and its check: with the job's `keep`, [`prune`].
+/// Without one, or when the backup just sent failed its check (so it can't
+/// stand in for one removed), nothing is listed or removed, and None.
 #[allow(clippy::too_many_arguments)]
 pub async fn after_upload<S: ObjectStore + Sync, L: Ledger + Sync>(
     store: &S,
@@ -165,8 +167,12 @@ pub async fn after_upload<S: ObjectStore + Sync, L: Ledger + Sync>(
     base: &str,
     current: &str,
     keep: Option<usize>,
+    checked: Outcome,
 ) -> Option<Result<Pruned, Failure>> {
     let keep = keep?;
+    if checked == Outcome::Failed {
+        return None;
+    }
     Some(prune(store, ledger, machine, service, base, current, keep).await)
 }
 
@@ -712,8 +718,17 @@ mod tests {
         let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
         let ledger = Lines::default();
 
-        let pruned =
-            after_upload(&s3, &ledger, "m1", "postgres", BASE, "300-scheduled", None).await;
+        let pruned = after_upload(
+            &s3,
+            &ledger,
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            None,
+            Outcome::Passed,
+        )
+        .await;
 
         assert!(pruned.is_none());
         assert_eq!(*s3.reads.lock().unwrap(), 0);
@@ -728,6 +743,45 @@ mod tests {
             BASE,
             "300-scheduled",
             Some(2),
+            Outcome::Passed,
+        )
+        .await;
+        assert_eq!(pruned.unwrap().unwrap().removed, vec!["100-scheduled"]);
+    }
+
+    #[tokio::test]
+    async fn a_backup_that_failed_its_check_pushes_nothing_out() {
+        let s3 = bucket_with(&["100-scheduled", "200-scheduled", "300-scheduled"]);
+        let ledger = Lines::default();
+
+        let pruned = after_upload(
+            &s3,
+            &ledger,
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            Some(2),
+            Outcome::Failed,
+        )
+        .await;
+
+        assert!(pruned.is_none());
+        assert_eq!(*s3.reads.lock().unwrap(), 0);
+        assert!(s3.deleted.lock().unwrap().is_empty());
+        assert!(ledger.lines.lock().unwrap().is_empty());
+
+        // One that couldn't be checked says nothing against it, as before
+        // there were checks.
+        let pruned = after_upload(
+            &s3,
+            &ledger,
+            "m1",
+            "postgres",
+            BASE,
+            "300-scheduled",
+            Some(2),
+            Outcome::NotChecked,
         )
         .await;
         assert_eq!(pruned.unwrap().unwrap().removed, vec!["100-scheduled"]);

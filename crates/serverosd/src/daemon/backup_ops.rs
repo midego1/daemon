@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daemon_audit::Actor;
 use daemon_backup::offsite::{self, object_base, Ledger};
 use daemon_backup::remote::{self, S3Store, S3Target};
-use daemon_backup::{Manifest, Strategy};
+use daemon_backup::{verify, Manifest, Strategy};
 use daemon_capability::{DataOp, Grant, MachineOp, Operation, Request};
 use daemon_jobs::{run_child, Failure, JobContext};
 use daemon_protocol::BackupDestination;
@@ -63,6 +63,7 @@ pub async fn backup_to(
     destination: &BackupDestination,
     keep: Option<usize>,
 ) -> Result<Value, Failure> {
+    let started = Instant::now();
     let strategy = strategy_for(service).await?;
     ctx.progress
         .line(format!(
@@ -125,7 +126,7 @@ pub async fn backup_to(
     names.push("manifest.json".into());
     let mut result = summary(&manifest, &location);
 
-    match destination {
+    let s3 = match destination {
         BackupDestination::S3 {
             endpoint,
             region,
@@ -150,48 +151,7 @@ pub async fn backup_to(
                 })
                 .await?;
             }
-
-            // With the panel's number, the oldest of this machine's backups
-            // of the service beyond it go from the bucket too. A panel that
-            // doesn't send one never asked for that, so nothing is removed.
-            if keep.is_some() {
-                ctx.progress.phase("prune", Some(98)).await;
-            }
-            let ledger = Removals {
-                broker: &app.broker,
-                actor,
-                service: &service.name,
-                bucket,
-            };
-            let pruned = offsite::after_upload(
-                &S3Store::new(&target),
-                &ledger,
-                &machine,
-                &service.name,
-                &object_base(prefix, &service.name, ""),
-                &manifest.id,
-                keep,
-            )
-            .await;
-            match pruned {
-                Some(Ok(pruned)) => {
-                    for left in &pruned.left {
-                        ctx.progress.line(format!("left {left}")).await;
-                    }
-                    result["removed_at_destination"] = json!(pruned.removed);
-                }
-                // The backup is there; the next one tries again.
-                Some(Err(e)) => {
-                    ctx.progress
-                        .line(format!(
-                            "couldn't remove older backups at the destination: {}",
-                            e.message
-                        ))
-                        .await;
-                    result["destination_prune_failed"] = json!(e.message);
-                }
-                None => {}
-            }
+            Some((target, bucket))
         }
         BackupDestination::Sftp {
             host,
@@ -212,9 +172,75 @@ pub async fn backup_to(
                 host_key.as_deref(),
             )
             .await?;
+            None
+        }
+    };
+
+    // What was sent is checked from the copy on the machine: S3 refuses an
+    // upload whose body doesn't match the SHA-256 it was signed with, and
+    // sftp stops at the first file it couldn't put, so the copy there is
+    // the same.
+    ctx.progress.phase("verify", Some(97)).await;
+    let verified = verify::verify(&dir, &manifest, &mut cancel, &ctx.progress).await;
+    ctx.progress
+        .line(format!("check: {}", verified.message))
+        .await;
+    let damaged = verified.outcome == verify::Outcome::Failed;
+    result["verify"] = json!(verified);
+
+    if let Some((target, bucket)) = s3 {
+        // With the panel's number, the oldest of this machine's backups of
+        // the service beyond it go from the bucket too. A panel that doesn't
+        // send one never asked for that, so nothing is removed; nor is
+        // anything after a backup that failed its check.
+        if keep.is_some() && !damaged {
+            ctx.progress.phase("prune", Some(98)).await;
+        }
+        let ledger = Removals {
+            broker: &app.broker,
+            actor,
+            service: &service.name,
+            bucket,
+        };
+        let pruned = offsite::after_upload(
+            &S3Store::new(&target),
+            &ledger,
+            &machine,
+            &service.name,
+            &object_base(prefix, &service.name, ""),
+            &manifest.id,
+            keep,
+            verified.outcome,
+        )
+        .await;
+        match pruned {
+            Some(Ok(pruned)) => {
+                for left in &pruned.left {
+                    ctx.progress.line(format!("left {left}")).await;
+                }
+                result["removed_at_destination"] = json!(pruned.removed);
+            }
+            // The backup is there; the next one tries again.
+            Some(Err(e)) => {
+                ctx.progress
+                    .line(format!(
+                        "couldn't remove older backups at the destination: {}",
+                        e.message
+                    ))
+                    .await;
+                result["destination_prune_failed"] = json!(e.message);
+            }
+            None if keep.is_some() && damaged => {
+                result["destination_prune_skipped"] = json!(
+                    "the backup just sent failed its check, so the older ones there were kept"
+                );
+            }
+            None => {}
         }
     }
 
+    result["snapshots_on_machine"] = json!(snapshots_on_machine(app, &service.name));
+    result["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(result)
 }
 
@@ -250,6 +276,16 @@ impl Ledger for Removals<'_> {
             None,
         );
     }
+}
+
+/// The ids of the service's snapshots still on the machine, oldest first,
+/// pre-deploy ones too: what can be restored from here.
+pub fn snapshots_on_machine(app: &App, service: &str) -> Vec<String> {
+    app.snapshotter
+        .list(service)
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
 }
 
 fn summary(manifest: &Manifest, location: &str) -> Value {

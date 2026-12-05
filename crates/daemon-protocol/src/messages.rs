@@ -842,6 +842,9 @@ pub enum Job {
         #[serde(default)]
         restore: Vec<SnapshotRef>,
     },
+    /// Snapshot a service on the machine. The result is the snapshot's
+    /// manifest, with `snapshots_on_machine`: the ids of the service's
+    /// snapshots still on the machine after pruning, oldest first.
     Backup {
         service: String,
         reason: String,
@@ -852,6 +855,13 @@ pub enum Job {
     /// destination, also `removed_at_destination` (the snapshots removed
     /// there, oldest first) or `destination_prune_failed` (why removing
     /// failed; the backup itself succeeded).
+    ///
+    /// Daemons that check their backups also add `duration_ms` (the whole
+    /// job), `snapshots_on_machine` (as on `Backup`) and `verify`, how the
+    /// files sent were checked once they were: `outcome` (`passed`,
+    /// `failed` or `not_checked`), `method` (like `gzip -t`) and `message`.
+    /// A failed check doesn't fail the job, but nothing is removed at the
+    /// destination after it: `destination_prune_skipped` says so.
     BackupTo {
         service: String,
         reason: String,
@@ -875,6 +885,8 @@ pub enum Job {
         #[serde(default)]
         public_keys: Option<Vec<String>>,
     },
+    /// Put a snapshot back. The result has `restored`,
+    /// `pre_restore_snapshot` and `snapshots_on_machine` (as on `Backup`).
     Restore {
         service: String,
         snapshot: String,

@@ -8,6 +8,7 @@ pub mod remote;
 pub mod retention;
 pub mod snapshot;
 pub mod strategy;
+pub mod verify;
 
 pub use snapshot::{Manifest, Snapshotter};
 pub use strategy::Strategy;

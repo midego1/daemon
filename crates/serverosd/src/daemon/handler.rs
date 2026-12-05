@@ -1289,7 +1289,10 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     .map(|m| format!("{} bytes via {}", m.total_bytes, m.strategy))
                     .as_deref(),
             );
-            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+            let mut result = serde_json::to_value(result?).unwrap_or(Value::Null);
+            result["snapshots_on_machine"] =
+                json!(super::backup_ops::snapshots_on_machine(&app, &managed.name));
+            Ok(result)
         }
 
         Job::BackupTo {
@@ -1367,7 +1370,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     .as_deref(),
             );
             let (safety, restored) = result?;
-            Ok(json!({"restored": restored.id, "pre_restore_snapshot": safety}))
+            Ok(json!({
+                "restored": restored.id,
+                "pre_restore_snapshot": safety,
+                "snapshots_on_machine": super::backup_ops::snapshots_on_machine(&app, &managed.name),
+            }))
         }
 
         Job::PackageUpdates {
