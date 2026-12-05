@@ -58,6 +58,7 @@ pub async fn backup_to(
     reason: &str,
     prefix: &str,
     destination: &BackupDestination,
+    keep: Option<usize>,
 ) -> Result<Value, Failure> {
     let strategy = strategy_for(service).await?;
     ctx.progress
@@ -77,6 +78,7 @@ pub async fn backup_to(
     let mut cancel = ctx.cancel.clone();
     let mut manifest = app
         .snapshotter
+        .keeping(keep)
         .take(
             service,
             &strategy,

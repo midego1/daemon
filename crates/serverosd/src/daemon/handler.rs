@@ -220,11 +220,13 @@ async fn restore_one(
     managed: &ManagedService,
     strategy: &daemon_backup::Strategy,
     snapshot: &str,
+    keep: Option<usize>,
 ) -> Result<(String, daemon_backup::Manifest), Failure> {
     let mut cancel = ctx.cancel.clone();
+    let snapshotter = app.snapshotter.keeping(keep);
     match &managed.run_by {
         RunBy::Systemd { .. } => {
-            app.snapshotter
+            snapshotter
                 .restore(
                     managed,
                     strategy,
@@ -236,7 +238,7 @@ async fn restore_one(
                 .await
         }
         _ => {
-            app.snapshotter
+            snapshotter
                 .restore(
                     managed,
                     strategy,
@@ -1034,7 +1036,8 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     service: managed.name.clone(),
                     snapshot: wanted.snapshot.clone(),
                 }))?;
-                let result = restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot).await;
+                let result =
+                    restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, None).await;
                 grant.finish(
                     &result.as_ref().map(|_| ()),
                     result
@@ -1280,14 +1283,22 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             reason,
             prefix,
             destination,
+            keep,
         } => {
             let managed = managed(&app, &service).await?;
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let result =
-                super::backup_ops::backup_to(&app, &ctx, &managed, &reason, &prefix, &destination)
-                    .await;
+            let result = super::backup_ops::backup_to(
+                &app,
+                &ctx,
+                &managed,
+                &reason,
+                &prefix,
+                &destination,
+                keep,
+            )
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
@@ -1316,7 +1327,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             result
         }
 
-        Job::Restore { service, snapshot } => {
+        Job::Restore {
+            service,
+            snapshot,
+            keep,
+        } => {
             let managed = managed(&app, &service).await?;
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
@@ -1325,7 +1340,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 service: managed.name.clone(),
                 snapshot: snapshot.clone(),
             }))?;
-            let result = restore_one(&app, &ctx, &managed, &strategy, &snapshot).await;
+            let result = restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
