@@ -217,6 +217,27 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_uploaded_backup_names_the_object_and_is_refused_read_only() {
+        let remove = Operation::Data(DataOp::RemoveUploaded {
+            service: "postgres".into(),
+            object: "s3://backups/acme/postgres/1700000000-scheduled/postgres.sql".into(),
+        });
+        let checks = checks_for(&remove);
+
+        assert_eq!(remove.verb(), "backup.remove_uploaded");
+        assert_eq!(
+            remove.target(),
+            "postgres s3://backups/acme/postgres/1700000000-scheduled/postgres.sql"
+        );
+        assert!(remove.mutates());
+        assert!(checks.contains(&Check::ReadOnlyMode));
+        // Retention after a backup, like pruning on the machine: no one is
+        // there to confirm it.
+        assert!(!checks.contains(&Check::Confirmation));
+        assert!(remove.path().is_none());
+    }
+
+    #[test]
     fn holding_packages_is_a_confirmed_change() {
         let hold = Operation::Machine(MachineOp::HoldPackages {
             hold: true,

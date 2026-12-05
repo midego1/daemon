@@ -119,6 +119,7 @@ pub enum DataOp {
     Snapshot { service: String },
     Restore { service: String, snapshot: String },
     UploadSnapshot { service: String },
+    RemoveUploaded { service: String, object: String },
     Browse { path: PathBuf },
     ReadFile { path: PathBuf },
     WriteFile { path: PathBuf },
@@ -187,6 +188,9 @@ impl Operation {
                 DataOp::Snapshot { .. } => "backup.create",
                 DataOp::Restore { .. } => "backup.restore",
                 DataOp::UploadSnapshot { .. } => "backup.upload",
+                // One object of a service's old backups at its destination
+                // (`s3://bucket/key`), once a newer one is uploaded.
+                DataOp::RemoveUploaded { .. } => "backup.remove_uploaded",
                 DataOp::Browse { .. } => "file.browse",
                 DataOp::ReadFile { .. } => "file.read",
                 DataOp::WriteFile { .. } => "file.write",
@@ -258,6 +262,7 @@ impl Operation {
                     service.clone()
                 }
                 DataOp::Restore { service, snapshot } => format!("{service} {snapshot}"),
+                DataOp::RemoveUploaded { service, object } => format!("{service} {object}"),
                 DataOp::Browse { path }
                 | DataOp::ReadFile { path }
                 | DataOp::WriteFile { path }
