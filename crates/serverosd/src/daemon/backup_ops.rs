@@ -114,8 +114,9 @@ pub async fn backup_to(
     };
     manifest.uploaded_to = Some(location.clone());
     let sent = send(ctx, &dir, &manifest, &base, destination).await;
-    uploading.finish(sent.is_ok(), &ctx.progress).await;
+    let finished = uploading.finish(sent.is_ok(), &ctx.progress).await;
     sent?;
+    finished?;
 
     Ok(summary(&manifest, &location))
 }
