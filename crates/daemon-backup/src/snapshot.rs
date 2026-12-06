@@ -49,6 +49,45 @@ pub struct Snapshotter {
     busy: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
+/// In a snapshot's folder while its upload hasn't finished.
+const NOT_UPLOADED: &str = "not-uploaded";
+
+/// A snapshot being uploaded, from [`Snapshotter::take_for_upload`]. It
+/// holds the service's lock until it's finished or dropped.
+pub struct Uploading {
+    snapshotter: Snapshotter,
+    service: String,
+    id: String,
+    pre_deploy: bool,
+    _busy: OwnedMutexGuard<()>,
+}
+
+impl Uploading {
+    /// Ends the upload. Once it worked, the snapshot counts toward the
+    /// backups kept, and the oldest beyond them are pruned. If it didn't,
+    /// nothing the panel can restore is pruned for it.
+    pub async fn finish(self, uploaded: bool, progress: &Progress) {
+        if uploaded {
+            let marker = self
+                .snapshotter
+                .service_dir(&self.service)
+                .join(&self.id)
+                .join(NOT_UPLOADED);
+            if let Err(e) = std::fs::remove_file(&marker) {
+                progress
+                    .line(format!(
+                        "could not mark snapshot {} as uploaded, so it isn't counted among those kept: {e}",
+                        self.id
+                    ))
+                    .await;
+            }
+        }
+        self.snapshotter
+            .prune(&self.service, self.pre_deploy, None, progress)
+            .await;
+    }
+}
+
 impl Snapshotter {
     pub fn new(backups_dir: PathBuf, disk_high_water_percent: u8, retention: usize) -> Self {
         Snapshotter {
@@ -136,16 +175,17 @@ impl Snapshotter {
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<Manifest, Failure> {
-        self.take_and_hold(service, strategy, reason, estimate, cancel, progress)
+        let _busy = self.one_at_a_time(&service.name, cancel, progress).await?;
+        self.take_keeping(service, strategy, reason, estimate, None, cancel, progress)
             .await
-            .map(|(manifest, _)| manifest)
     }
 
-    /// Takes a snapshot, and gives back the service's lock with it, so no
-    /// other backup or restore of the service can prune the snapshot while
-    /// the caller still uses it (to upload it, say). Dropping the guard lets
-    /// them run.
-    pub async fn take_and_hold(
+    /// Takes a snapshot to upload. It doesn't count toward the backups kept
+    /// until [`Uploading::finish`] says the upload worked: the panel can only
+    /// restore a backup whose upload it saw succeed, so one that failed must
+    /// never push out one it can. The service's lock is held until then, so
+    /// no other backup or restore of the service prunes it while it's sent.
+    pub async fn take_for_upload(
         &self,
         service: &ManagedService,
         strategy: &Strategy,
@@ -153,12 +193,19 @@ impl Snapshotter {
         estimate: u64,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
-    ) -> Result<(Manifest, OwnedMutexGuard<()>), Failure> {
+    ) -> Result<(Manifest, Uploading), Failure> {
         let busy = self.one_at_a_time(&service.name, cancel, progress).await?;
         let manifest = self
-            .take_keeping(service, strategy, reason, estimate, None, cancel, progress)
+            .capture(service, strategy, reason, estimate, true, cancel, progress)
             .await?;
-        Ok((manifest, busy))
+        let uploading = Uploading {
+            snapshotter: self.clone(),
+            service: service.name.clone(),
+            id: manifest.id.clone(),
+            pre_deploy: reason == crate::PRE_DEPLOY,
+            _busy: busy,
+        };
+        Ok((manifest, uploading))
     }
 
     /// `take`, but pruning never removes the snapshot `protect` names. A
@@ -173,6 +220,34 @@ impl Snapshotter {
         reason: &str,
         estimate: u64,
         protect: Option<&str>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<Manifest, Failure> {
+        let manifest = self
+            .capture(service, strategy, reason, estimate, false, cancel, progress)
+            .await?;
+        self.prune(
+            &service.name,
+            reason == crate::PRE_DEPLOY,
+            protect,
+            progress,
+        )
+        .await;
+        Ok(manifest)
+    }
+
+    /// Dumps the service into a new snapshot and records its manifest. One
+    /// taken `for_upload` is marked as not uploaded before its manifest is
+    /// written, so even a daemon stopped mid-upload never leaves one that
+    /// counts toward the backups kept.
+    #[allow(clippy::too_many_arguments)]
+    async fn capture(
+        &self,
+        service: &ManagedService,
+        strategy: &Strategy,
+        reason: &str,
+        estimate: u64,
+        for_upload: bool,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<Manifest, Failure> {
@@ -195,6 +270,14 @@ impl Snapshotter {
             )
         })?;
         restrict(&dir);
+        if for_upload {
+            std::fs::write(dir.join(NOT_UPLOADED), b"").map_err(|e| {
+                Failure::new(
+                    "prepare",
+                    format!("could not mark {} as not uploaded: {e}", dir.display()),
+                )
+            })?;
+        }
 
         progress.phase("dump", Some(20)).await;
 
@@ -346,14 +429,32 @@ impl Snapshotter {
         )
         .map_err(|e| Failure::new("record", e.to_string()))?;
 
+        Ok(manifest)
+    }
+
+    /// Removes the service's oldest snapshots beyond the number kept, never
+    /// the one `protect` names. Pre-deploy snapshots and everything else are
+    /// kept separately. A snapshot whose upload didn't finish doesn't count
+    /// toward the number, as the panel can't restore it; it stays only until
+    /// a newer one is taken, which holds newer data.
+    async fn prune(
+        &self,
+        service: &str,
+        pre_deploy: bool,
+        protect: Option<&str>,
+        progress: &Progress,
+    ) {
         progress.phase("prune", Some(95)).await;
-        // Pre-deploy snapshots and everything else are kept separately.
-        let pre_deploy = reason == crate::PRE_DEPLOY;
+        let dir = self.service_dir(service);
         let group: Vec<Manifest> = self
-            .list(&service.name)
+            .list(service)
             .into_iter()
             .filter(|m| (m.reason == crate::PRE_DEPLOY) == pre_deploy)
             .collect();
+        let newest = group.last().map(|m| m.id.clone());
+        let (not_uploaded, counted): (Vec<Manifest>, Vec<Manifest>) = group
+            .into_iter()
+            .partition(|m| dir.join(&m.id).join(NOT_UPLOADED).exists());
         let keep = if pre_deploy {
             crate::PRE_DEPLOY_RETENTION
         } else {
@@ -361,21 +462,19 @@ impl Snapshotter {
         };
         if !pre_deploy && self.keep.is_some() {
             progress
-                .line(format!(
-                    "keeping the last {keep} backups of {}",
-                    service.name
-                ))
+                .line(format!("keeping the last {keep} backups of {service}"))
                 .await;
         }
-        for old in retention::to_prune(&group, keep) {
+        let stale = not_uploaded
+            .into_iter()
+            .filter(|m| Some(&m.id) != newest.as_ref());
+        for old in retention::to_prune(&counted, keep).into_iter().chain(stale) {
             if protect == Some(old.id.as_str()) {
                 continue;
             }
-            let _ = std::fs::remove_dir_all(self.service_dir(&service.name).join(&old.id));
+            let _ = std::fs::remove_dir_all(dir.join(&old.id));
             progress.line(format!("pruned snapshot {}", old.id)).await;
         }
-
-        Ok(manifest)
     }
 
     pub async fn restore<L: Lifecycle>(
@@ -1036,7 +1135,7 @@ mod tests {
 
         // A backup that's still being uploaded holds the service's lock.
         let (_, uploading) = snapshotter
-            .take_and_hold(
+            .take_for_upload(
                 &service,
                 &strategy,
                 "manual",
@@ -1066,7 +1165,7 @@ mod tests {
         );
         assert_eq!(ids(&snapshotter).len(), 1);
 
-        drop(uploading);
+        uploading.finish(true, &progress).await;
         backup.await.unwrap();
         assert_eq!(ids(&snapshotter).len(), 2);
 
@@ -1090,6 +1189,87 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.phase, "cancelled");
         assert_eq!(ids(&snapshotter).len(), 2);
+    }
+
+    /// A backup run as the panel's scheduled ones are: taken, then uploaded
+    /// or not.
+    async fn backup(
+        snapshotter: &Snapshotter,
+        service: &ManagedService,
+        strategy: &Strategy,
+        uploaded: bool,
+    ) -> String {
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let (manifest, uploading) = snapshotter
+            .take_for_upload(service, strategy, "scheduled", 1024, &mut cancel, &progress)
+            .await
+            .unwrap();
+        uploading.finish(uploaded, &progress).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        manifest.id
+    }
+
+    #[tokio::test]
+    async fn failed_uploads_never_push_out_backups_the_panel_can_restore() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+
+        let first = backup(&snapshotter, &service, &strategy, true).await;
+        let second = backup(&snapshotter, &service, &strategy, true).await;
+
+        // Two nights of an expired key: both backups the panel lists stay,
+        // and only the newest failed one is kept beside them.
+        let failed = backup(&snapshotter, &service, &strategy, false).await;
+        assert_eq!(
+            ids(&snapshotter),
+            vec![first.clone(), second.clone(), failed]
+        );
+        let failed_again = backup(&snapshotter, &service, &strategy, false).await;
+        assert_eq!(ids(&snapshotter), vec![first, second.clone(), failed_again]);
+
+        // The key is fixed: the failed one goes, and two the panel can
+        // restore are kept.
+        let third = backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(ids(&snapshotter), vec![second, third]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_cut_off_never_counts_toward_those_kept() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        let first = backup(&snapshotter, &service, &strategy, true).await;
+        let second = backup(&snapshotter, &service, &strategy, true).await;
+
+        // The daemon stops mid-upload: the job never finishes it.
+        let (cut_off, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        drop(uploading);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(
+            ids(&snapshotter),
+            vec![first.clone(), second.clone(), cut_off.id]
+        );
+
+        // A local snapshot after it counts, and the cut-off one goes, not
+        // the backups the panel lists.
+        let local = snapshotter
+            .take(&service, &strategy, "manual", 1024, &mut cancel, &progress)
+            .await
+            .unwrap();
+        assert_eq!(ids(&snapshotter), vec![second, local.id]);
     }
 
     /// Stops the service only when let, and starts it straight away.
