@@ -87,12 +87,13 @@ pub async fn backup_to(
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
     let mut cancel = ctx.cancel.clone();
-    // The service's lock is held through the upload, so another backup or
-    // restore of it can't prune this snapshot while it's being sent.
-    let (mut manifest, _busy) = app
+    // Until the upload works, this snapshot doesn't count toward the backups
+    // kept, and the service's lock is held, so another backup or restore of
+    // it can't prune it while it's being sent.
+    let (mut manifest, uploading) = app
         .snapshotter
         .keeping(keep)
-        .take_and_hold(
+        .take_for_upload(
             service,
             &strategy,
             reason,
@@ -112,9 +113,24 @@ pub async fn backup_to(
         BackupDestination::Sftp { host, .. } => format!("sftp://{host}/{base}"),
     };
     manifest.uploaded_to = Some(location.clone());
+    let sent = send(ctx, &dir, &manifest, &base, destination).await;
+    uploading.finish(sent.is_ok(), &ctx.progress).await;
+    sent?;
+
+    Ok(summary(&manifest, &location))
+}
+
+/// Uploads a snapshot's files, then its manifest.
+async fn send(
+    ctx: &JobContext,
+    dir: &Path,
+    manifest: &Manifest,
+    base: &str,
+    destination: &BackupDestination,
+) -> Result<(), Failure> {
     std::fs::write(
         dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+        serde_json::to_vec_pretty(manifest).unwrap_or_default(),
     )
     .map_err(|e| Failure::new("record", e.to_string()))?;
 
@@ -157,9 +173,9 @@ pub async fn backup_to(
         } => {
             sftp_upload(
                 ctx,
-                &dir,
+                dir,
                 &names,
-                &base,
+                base,
                 host,
                 *port,
                 user,
@@ -169,8 +185,7 @@ pub async fn backup_to(
             .await?;
         }
     }
-
-    Ok(summary(&manifest, &location))
+    Ok(())
 }
 
 fn summary(manifest: &Manifest, location: &str) -> Value {
