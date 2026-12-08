@@ -1393,24 +1393,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let estimate = app
-                .snapshotter
-                .list(&managed.name)
-                .last()
-                .map(|m| m.total_bytes)
-                .unwrap_or(256 * 1024 * 1024);
             let mut cancel = ctx.cancel.clone();
-            let result = app
-                .snapshotter
-                .take(
-                    &managed,
-                    &strategy,
-                    &reason,
-                    estimate,
-                    &mut cancel,
-                    &ctx.progress,
-                )
-                .await;
+            let result = super::backup_ops::take_local(
+                &app.snapshotter,
+                &app.state,
+                &managed,
+                &strategy,
+                &reason,
+                &mut cancel,
+                &ctx.progress,
+            )
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result

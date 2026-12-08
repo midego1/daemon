@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use daemon_audit::Actor;
 use daemon_backup::remote::{self, S3Target};
-use daemon_backup::{Manifest, Strategy};
+use daemon_backup::{Manifest, Snapshotter, Strategy};
 use daemon_capability::{MachineOp, Operation, Request};
 use daemon_jobs::{run_child, Failure, JobContext};
 use daemon_protocol::BackupDestination;
@@ -56,6 +56,8 @@ pub fn secrets(destination: &BackupDestination) -> Vec<String> {
 /// is remembered for the service, so a job that sends none (every rollback,
 /// and older panels) prunes to the number the panel last asked for, never
 /// below what it lists. Where no number was ever sent, `None`: the default.
+/// One that can't be read keeps the most a panel can ask for, so it never
+/// prunes what the panel lists.
 pub fn keep_for(state: &State, service: &str, sent: Option<usize>) -> Option<usize> {
     let key = format!("backup.{service}.keep");
     match sent {
@@ -66,12 +68,46 @@ pub fn keep_for(state: &State, service: &str, sent: Option<usize>) -> Option<usi
             }
             Some(keep)
         }
-        None => state
-            .kv_get(&key)
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse().ok()),
+        None => match state.kv_get(&key) {
+            Ok(None) => None,
+            Ok(Some(value)) => match value.parse() {
+                Ok(keep) => Some(keep),
+                Err(_) => {
+                    warn!(
+                        service,
+                        value, "the number of backups to keep is unreadable; keeping the most"
+                    );
+                    Some(daemon_backup::MAX_KEEP)
+                }
+            },
+            Err(e) => {
+                warn!(service, error = %e, "could not read how many backups to keep; keeping the most");
+                Some(daemon_backup::MAX_KEEP)
+            }
+        },
     }
+}
+
+/// A local snapshot, from a job that sends no number, pruned to the one
+/// the panel last sent for the service.
+pub async fn take_local(
+    snapshotter: &Snapshotter,
+    state: &State,
+    service: &ManagedService,
+    strategy: &Strategy,
+    reason: &str,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    progress: &daemon_jobs::Progress,
+) -> Result<Manifest, Failure> {
+    let estimate = snapshotter
+        .list(&service.name)
+        .last()
+        .map(|m| m.total_bytes)
+        .unwrap_or(256 * 1024 * 1024);
+    snapshotter
+        .keeping(keep_for(state, &service.name, None))
+        .take(service, strategy, reason, estimate, cancel, progress)
+        .await
 }
 
 pub async fn backup_to(
@@ -1179,9 +1215,21 @@ mod tests {
         assert_eq!(keep_for(&state, "db", None), Some(90));
     }
 
+    #[test]
+    fn a_number_that_can_t_be_read_keeps_the_most() {
+        let state = State::in_memory().unwrap();
+        for stored in ["abc", "-1", ""] {
+            state.kv_set("backup.db.keep", stored).unwrap();
+            assert_eq!(
+                keep_for(&state, "db", None),
+                Some(daemon_backup::MAX_KEEP),
+                "{stored:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_rollback_after_a_restart_keeps_the_number_the_panel_last_sent() {
-        use daemon_backup::Snapshotter;
         use tokio::sync::watch;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1272,6 +1320,24 @@ mod tests {
         assert_eq!(kept.len(), 31);
         assert!(kept.contains(&oldest.id) && kept.contains(&safety));
         assert!((1..30).all(|n| kept.contains(&format!("newer-{n}"))));
+
+        // A local backup, which sends no number either, keeps 30 too: the
+        // pre-restore snapshot and itself make 32, and only 2 go.
+        let local = take_local(
+            &snapshotter,
+            &state,
+            &service,
+            &strategy,
+            "manual",
+            &mut cancel,
+            &progress,
+        )
+        .await
+        .unwrap();
+        let kept: Vec<String> = snapshotter.list("app").into_iter().map(|m| m.id).collect();
+        assert_eq!(kept.len(), 30);
+        assert!(kept.contains(&safety) && kept.contains(&local.id));
+        assert!((2..30).all(|n| kept.contains(&format!("newer-{n}"))));
 
         // Where no number was ever sent, the default.
         assert_eq!(keep_for(&state, "web", None), None);
