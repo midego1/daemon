@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,9 +42,14 @@ pub struct Snapshotter {
     /// without one, a rollback's restore or an older panel's, keeps
     /// `retention`, so snapshots never pile up where nothing sends one.
     keep: Option<usize>,
-    /// One backup or restore of a service at a time, so a backup finishing
-    /// during a restore can't prune the snapshot being restored.
+    /// One snapshot, restore or prune of a service at a time, so a backup
+    /// finishing during a restore can't prune the snapshot being restored.
     busy: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Snapshots being uploaded, by service and id. An upload runs outside
+    /// the service's lock, so these are what keep other jobs' pruning off
+    /// them until it's finished. Only in memory: after a restart none is
+    /// being uploaded.
+    uploads: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 /// In a snapshot's folder while its upload hasn't finished.
@@ -53,14 +58,14 @@ const NOT_UPLOADED: &str = "not-uploaded";
 /// In a pre-restore snapshot's folder while its restore hasn't finished.
 const NOT_RESTORED: &str = "restore-unfinished";
 
-/// A snapshot being uploaded, from [`Snapshotter::take_for_upload`]. It
-/// holds the service's lock until it's finished or dropped.
+/// A snapshot being uploaded, from [`Snapshotter::take_for_upload`]. No
+/// pruning removes it, and no restore reads it, until it's finished or
+/// dropped.
 pub struct Uploading {
     snapshotter: Snapshotter,
     service: String,
     id: String,
     pre_deploy: bool,
-    _busy: OwnedMutexGuard<()>,
 }
 
 impl Uploading {
@@ -68,11 +73,26 @@ impl Uploading {
     /// backups kept, and the oldest beyond them are pruned. If it didn't,
     /// nothing the panel can restore is pruned for it.
     ///
+    /// This waits for the service's lock first, so a restore running now
+    /// finishes before its snapshot can be pruned.
+    ///
     /// Fails when the upload worked but the snapshot can't be marked as
     /// uploaded: it doesn't count then, and goes when a newer one is taken,
     /// so the job must fail too, or the panel would offer a backup the
-    /// machine is about to delete.
-    pub async fn finish(self, uploaded: bool, progress: &Progress) -> Result<(), Failure> {
+    /// machine is about to delete. Cancelled while waiting, it fails the
+    /// same way.
+    pub async fn finish(
+        self,
+        uploaded: bool,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(), Failure> {
+        let _busy = self
+            .snapshotter
+            .one_at_a_time(&self.service, cancel, progress)
+            .await?;
+        // A failed one is pruned like any other now, once it isn't the newest.
+        self.snapshotter.uploaded(&self.service, &self.id);
         let dir = self.snapshotter.service_dir(&self.service).join(&self.id);
         let marked = if uploaded {
             std::fs::remove_file(dir.join(NOT_UPLOADED)).map_err(|e| {
@@ -98,6 +118,12 @@ impl Uploading {
     }
 }
 
+impl Drop for Uploading {
+    fn drop(&mut self) {
+        self.snapshotter.uploaded(&self.service, &self.id);
+    }
+}
+
 impl Snapshotter {
     pub fn new(backups_dir: PathBuf, disk_high_water_percent: u8, retention: usize) -> Self {
         Snapshotter {
@@ -106,6 +132,7 @@ impl Snapshotter {
             retention,
             keep: None,
             busy: Arc::default(),
+            uploads: Arc::default(),
         }
     }
 
@@ -159,6 +186,17 @@ impl Snapshotter {
         }
     }
 
+    fn is_uploading(&self, service: &str, id: &str) -> bool {
+        let uploads = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+        uploads.contains(&(sanitise(service), id.to_string()))
+    }
+
+    /// The snapshot isn't being uploaded any more, whether it worked or not.
+    fn uploaded(&self, service: &str, id: &str) {
+        let mut uploads = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+        uploads.remove(&(sanitise(service), id.to_string()));
+    }
+
     pub fn service_dir(&self, service: &str) -> PathBuf {
         self.backups_dir.join(sanitise(service))
     }
@@ -195,8 +233,12 @@ impl Snapshotter {
     /// Takes a snapshot to upload. It doesn't count toward the backups kept
     /// until [`Uploading::finish`] says the upload worked: the panel can only
     /// restore a backup whose upload it saw succeed, so one that failed must
-    /// never push out one it can. The service's lock is held until then, so
-    /// no other backup or restore of the service prunes it while it's sent.
+    /// never push out one it can.
+    ///
+    /// The service's lock is held only while the snapshot is taken, so a
+    /// deploy's snapshot or a restore doesn't wait for a long upload. Until
+    /// it's finished, no other job's pruning removes it, and no restore reads
+    /// it, as it still has its marker.
     pub async fn take_for_upload(
         &self,
         service: &ManagedService,
@@ -218,13 +260,17 @@ impl Snapshotter {
                 progress,
             )
             .await?;
+        {
+            let mut uploads = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+            uploads.insert((sanitise(&service.name), manifest.id.clone()));
+        }
         let uploading = Uploading {
             snapshotter: self.clone(),
             service: service.name.clone(),
             id: manifest.id.clone(),
             pre_deploy: reason == crate::PRE_DEPLOY,
-            _busy: busy,
         };
+        drop(busy);
         Ok((manifest, uploading))
     }
 
@@ -509,8 +555,8 @@ impl Snapshotter {
     }
 
     /// Removes the service's oldest snapshots beyond the number kept, never
-    /// the one `protect` names. Pre-deploy snapshots and everything else are
-    /// kept separately.
+    /// the one `protect` names nor one being uploaded. Pre-deploy snapshots
+    /// and everything else are kept separately. Run with the service's lock.
     ///
     /// Only snapshots the panel can restore count toward the number. One
     /// whose upload didn't finish stays only until a newer one is taken,
@@ -569,7 +615,7 @@ impl Snapshotter {
             .chain(stale_uploads)
             .chain(stale_restores)
         {
-            if protect == Some(old.id.as_str()) {
+            if protect == Some(old.id.as_str()) || self.is_uploading(service, &old.id) {
                 continue;
             }
             let _ = std::fs::remove_dir_all(dir.join(&old.id));
@@ -593,6 +639,17 @@ impl Snapshotter {
             .find(|m| m.id == snapshot_id)
             .ok_or_else(|| Failure::new("restore", format!("snapshot {snapshot_id} not found")))?;
         let dir = self.service_dir(&service.name).join(&manifest.id);
+        // Still being uploaded, or its upload failed: the panel never lists
+        // it, and the machine doesn't keep it.
+        if dir.join(NOT_UPLOADED).exists() {
+            return Err(Failure::new(
+                "restore",
+                format!(
+                    "snapshot {snapshot_id} is a backup whose upload hasn't finished, or failed"
+                ),
+            )
+            .with_next_step("Restore a backup whose upload worked."));
+        }
 
         progress.phase("verify", Some(5)).await;
         for file in &manifest.files {
@@ -1269,53 +1326,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_backup_waits_for_one_being_uploaded() {
+    async fn a_deploy_or_backup_never_waits_for_an_upload() {
         let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
         let progress = progress();
-        let (_restore_tx, mut restore_cancel) = watch::channel(false);
+        let (_tx, mut cancel) = watch::channel(false);
+        let soon = Duration::from_millis(500);
 
-        // A backup that's still being uploaded holds the service's lock.
-        let (_, uploading) = snapshotter
-            .take_for_upload(
-                &service,
-                &strategy,
-                "manual",
-                1024,
-                &mut restore_cancel,
-                &progress,
-            )
+        // A backup that's still being uploaded.
+        let (sending, uploading) = snapshotter
+            .take_for_upload(&service, &strategy, "manual", 1024, &mut cancel, &progress)
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
 
-        // A job's own number gives a copy; it still waits on the same lock.
-        let keeping = snapshotter.keeping(Some(2));
-        let (_tx, mut cancel) = watch::channel(false);
-        let mut backup = std::pin::pin!(keeping.take(
-            &service,
-            &strategy,
-            "scheduled",
-            1024,
-            &mut cancel,
-            &progress
-        ));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), &mut backup)
-                .await
-                .is_err(),
-            "the backup should wait"
+        // A deploy's snapshot goes ahead.
+        let deploy = tokio::time::timeout(
+            soon,
+            snapshotter.take(
+                &service,
+                &strategy,
+                crate::PRE_DEPLOY,
+                1024,
+                &mut cancel,
+                &progress,
+            ),
+        )
+        .await
+        .expect("the deploy's snapshot shouldn't wait for the upload")
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // So does another backup, whose upload fails. It's newer, yet its
+        // pruning leaves the one still being sent alone.
+        let (newer, uploading_newer) = tokio::time::timeout(
+            soon,
+            snapshotter.take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            ),
+        )
+        .await
+        .expect("the backup shouldn't wait for the upload")
+        .unwrap();
+        uploading_newer
+            .finish(false, &mut cancel, &progress)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&snapshotter),
+            vec![sending.id.clone(), deploy.id.clone(), newer.id.clone()]
         );
-        assert_eq!(ids(&snapshotter).len(), 1);
 
-        uploading.finish(true, &progress).await.unwrap();
-        backup.await.unwrap();
-        assert_eq!(ids(&snapshotter).len(), 2);
+        // Once it's sent, it counts. The failed one goes when it's no longer
+        // the newest.
+        uploading
+            .finish(true, &mut cancel, &progress)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&snapshotter),
+            vec![sending.id.clone(), deploy.id.clone(), newer.id]
+        );
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let next = backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(ids(&snapshotter), vec![sending.id, deploy.id, next]);
 
         // Cancelling a job that's waiting stops it waiting.
+        let (_restore_tx, mut restore_cancel) = watch::channel(false);
         let _restoring = snapshotter
             .one_at_a_time("app", &mut restore_cancel, &progress)
             .await
             .unwrap();
-        let (cancel_tx, mut cancel) = watch::channel(false);
+        let (cancel_tx, mut cancelled) = watch::channel(false);
         cancel_tx.send(true).unwrap();
         let failure = snapshotter
             .take(
@@ -1323,13 +1410,13 @@ mod tests {
                 &strategy,
                 "scheduled",
                 1024,
-                &mut cancel,
+                &mut cancelled,
                 &progress,
             )
             .await
             .unwrap_err();
         assert_eq!(failure.phase, "cancelled");
-        assert_eq!(ids(&snapshotter).len(), 2);
+        assert_eq!(ids(&snapshotter).len(), 3);
     }
 
     /// A backup run as the panel's scheduled ones are: taken, then uploaded
@@ -1346,7 +1433,10 @@ mod tests {
             .take_for_upload(service, strategy, "scheduled", 1024, &mut cancel, &progress)
             .await
             .unwrap();
-        uploading.finish(uploaded, &progress).await.unwrap();
+        uploading
+            .finish(uploaded, &mut cancel, &progress)
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
         manifest.id
     }
@@ -1442,7 +1532,10 @@ mod tests {
         std::fs::remove_file(&marker).unwrap();
         std::fs::create_dir_all(marker.join("held")).unwrap();
 
-        let failure = uploading.finish(true, &progress).await.unwrap_err();
+        let failure = uploading
+            .finish(true, &mut cancel, &progress)
+            .await
+            .unwrap_err();
         assert_eq!(failure.phase, "record");
         assert!(failure.message.contains(&stuck.id));
         // So the panel records it as failed, and the two it lists stay.
@@ -1723,6 +1816,207 @@ mod tests {
         assert_eq!(restored.id, taken[0]);
         backup.await.unwrap();
         assert_eq!(ids(&snapshotter).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_restore_never_reads_a_snapshot_still_being_uploaded() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+        let progress = progress();
+        let (_tx, mut cancel) = watch::channel(false);
+        let systemd = daemon_services::systemd::SystemdAdapter::default();
+
+        let listed = backup(&snapshotter, &service, &strategy, true).await;
+        let (sending, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // The one being sent can't be restored yet.
+        let failure = snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &sending.id,
+                &systemd,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.phase, "restore");
+        assert!(failure.message.contains(&sending.id), "{}", failure.message);
+        assert_eq!(ids(&snapshotter), vec![listed.clone(), sending.id.clone()]);
+
+        // Another one can, and its newer pre-restore snapshot leaves the one
+        // being sent alone.
+        let (safety, _) = snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &listed,
+                &systemd,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&snapshotter),
+            vec![listed, sending.id.clone(), safety.clone()]
+        );
+
+        // Sent, it counts and can be restored.
+        uploading
+            .finish(true, &mut cancel, &progress)
+            .await
+            .unwrap();
+        assert_eq!(ids(&snapshotter), vec![sending.id.clone(), safety]);
+        snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &sending.id,
+                &systemd,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+
+        // A failed upload never can.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let failed = backup(&snapshotter, &service, &strategy, false).await;
+        let failure = snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &failed,
+                &systemd,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert!(failure.message.contains(&failed), "{}", failure.message);
+    }
+
+    #[tokio::test]
+    async fn an_upload_finishing_during_a_restore_waits_to_prune() {
+        let (_dir, _app, mut service, strategy, snapshotter) = setup("one");
+        service.run_by = RunBy::Docker {
+            container: "app".into(),
+        };
+        let snapshotter = snapshotter.keeping(Some(2));
+        let progress = progress();
+        let (_tx, mut cancel) = watch::channel(false);
+
+        let oldest = backup(&snapshotter, &service, &strategy, true).await;
+        backup(&snapshotter, &service, &strategy, true).await;
+        let (sending, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // The oldest is being restored, past its pre-restore snapshot.
+        let lifecycle = StopsWhenLet(tokio::sync::Notify::new());
+        let (_restore_tx, mut restore_cancel) = watch::channel(false);
+        let mut restore = std::pin::pin!(snapshotter.restore(
+            &service,
+            &strategy,
+            &oldest,
+            &lifecycle,
+            &mut restore_cancel,
+            &progress
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut restore)
+                .await
+                .is_err(),
+            "the restore should wait for the stop"
+        );
+
+        // The upload finishes now. Counting it would prune the oldest, so
+        // it waits for the restore.
+        let mut finish = std::pin::pin!(uploading.finish(true, &mut cancel, &progress));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut finish)
+                .await
+                .is_err(),
+            "the upload's end should wait for the restore"
+        );
+        assert!(ids(&snapshotter).contains(&oldest));
+        assert!(ids(&snapshotter).contains(&sending.id));
+
+        lifecycle.0.notify_one();
+        let (safety, restored) = restore.await.unwrap();
+        assert_eq!(restored.id, oldest);
+        finish.await.unwrap();
+        assert_eq!(ids(&snapshotter), vec![sending.id, safety]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_cancelled_while_waiting_to_finish_never_counts() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+        let progress = progress();
+        let (_tx, mut cancel) = watch::channel(false);
+
+        let first = backup(&snapshotter, &service, &strategy, true).await;
+        let second = backup(&snapshotter, &service, &strategy, true).await;
+        let (sending, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+
+        // Sent, but cancelled while a restore holds the service.
+        let (_restore_tx, mut restore_cancel) = watch::channel(false);
+        let restoring = snapshotter
+            .one_at_a_time("app", &mut restore_cancel, &progress)
+            .await
+            .unwrap();
+        let (cancel_tx, mut cancelled) = watch::channel(false);
+        cancel_tx.send(true).unwrap();
+        let failure = uploading
+            .finish(true, &mut cancelled, &progress)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.phase, "cancelled");
+        drop(restoring);
+
+        // It never counts, and the next backup prunes it, not those listed.
+        assert!(snapshotter
+            .service_dir("app")
+            .join(&sending.id)
+            .join(NOT_UPLOADED)
+            .exists());
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let next = backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(ids(&snapshotter), vec![second, next]);
+        assert!(!ids(&snapshotter).contains(&first));
     }
 
     /// A backup the panel lists, written straight to disk with no files.

@@ -88,8 +88,8 @@ pub async fn backup_to(
         .unwrap_or(256 * 1024 * 1024);
     let mut cancel = ctx.cancel.clone();
     // Until the upload works, this snapshot doesn't count toward the backups
-    // kept, and the service's lock is held, so another backup or restore of
-    // it can't prune it while it's being sent.
+    // kept. The service's lock is held only while it's taken: no other job
+    // prunes or restores it while it's being sent, and a deploy doesn't wait.
     let (mut manifest, uploading) = app
         .snapshotter
         .keeping(keep)
@@ -114,7 +114,9 @@ pub async fn backup_to(
     };
     manifest.uploaded_to = Some(location.clone());
     let sent = send(ctx, &dir, &manifest, &base, destination).await;
-    let finished = uploading.finish(sent.is_ok(), &ctx.progress).await;
+    let finished = uploading
+        .finish(sent.is_ok(), &mut cancel, &ctx.progress)
+        .await;
     sent?;
     finished?;
 
