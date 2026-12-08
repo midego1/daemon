@@ -58,6 +58,37 @@ const NOT_UPLOADED: &str = "not-uploaded";
 /// In a pre-restore snapshot's folder while its restore hasn't finished.
 const NOT_RESTORED: &str = "restore-unfinished";
 
+/// A restore's pre-restore snapshot, from [`Snapshotter::restore_uncounted`],
+/// once the restore has worked. Dropped without [`PreRestore::count`], it
+/// stays uncounted, and is kept as a failed restore's snapshot is.
+#[must_use = "a pre-restore snapshot counts only once count() is called"]
+pub struct PreRestore {
+    id: String,
+    dir: PathBuf,
+}
+
+impl PreRestore {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Counts it toward the backups kept, now the panel lists it, and
+    /// returns its id.
+    pub async fn count(self, progress: &Progress) -> String {
+        // Left in place, it's kept a little longer than the panel expects,
+        // never shorter.
+        if let Err(e) = std::fs::remove_file(self.dir.join(NOT_RESTORED)) {
+            progress
+                .line(format!(
+                    "could not mark pre-restore snapshot {} as counted: {e}",
+                    self.id
+                ))
+                .await;
+        }
+        self.id
+    }
+}
+
 /// A snapshot being uploaded, from [`Snapshotter::take_for_upload`]. No
 /// pruning removes it, and no restore reads it, until it's finished or
 /// dropped.
@@ -623,6 +654,9 @@ impl Snapshotter {
         }
     }
 
+    /// Restores a snapshot, first taking a pre-restore snapshot of what's
+    /// there, which counts toward the backups kept once the restore works.
+    /// Returns its id and the restored snapshot's manifest.
     pub async fn restore<L: Lifecycle>(
         &self,
         service: &ManagedService,
@@ -632,6 +666,26 @@ impl Snapshotter {
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<(String, Manifest), Failure> {
+        let (safety, manifest) = self
+            .restore_uncounted(service, strategy, snapshot_id, lifecycle, cancel, progress)
+            .await?;
+        Ok((safety.count(progress).await, manifest))
+    }
+
+    /// [`Snapshotter::restore`], but the pre-restore snapshot counts only
+    /// once [`PreRestore::count`] is called. A job that restores several
+    /// services, a rollback, counts them all once every one has worked: the
+    /// panel records none of them otherwise, so they're kept as a failed
+    /// restore's snapshot is.
+    pub async fn restore_uncounted<L: Lifecycle>(
+        &self,
+        service: &ManagedService,
+        strategy: &Strategy,
+        snapshot_id: &str,
+        lifecycle: &L,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(PreRestore, Manifest), Failure> {
         let _busy = self.one_at_a_time(&service.name, cancel, progress).await?;
         let manifest = self
             .list(&service.name)
@@ -696,19 +750,13 @@ impl Snapshotter {
             .put_back(service, strategy, &dir, lifecycle, cancel, progress)
             .await
         {
-            Ok(()) => {
-                // Left in place, it's kept a little longer than the panel
-                // expects, never shorter.
-                if let Err(e) = std::fs::remove_file(safety_dir.join(NOT_RESTORED)) {
-                    progress
-                        .line(format!(
-                            "could not mark pre-restore snapshot {} as counted: {e}",
-                            safety.id
-                        ))
-                        .await;
-                }
-                Ok((safety.id, manifest))
-            }
+            Ok(()) => Ok((
+                PreRestore {
+                    id: safety.id,
+                    dir: safety_dir,
+                },
+                manifest,
+            )),
             Err(mut failure) => {
                 failure.message = format!(
                     "{}; the data from before the restore is in pre-restore snapshot {}",
@@ -1731,6 +1779,115 @@ mod tests {
         );
         let fourth = backup(&snapshotter, &service, &strategy, true).await;
         assert_eq!(ids(&snapshotter), vec![third, fourth]);
+    }
+
+    #[tokio::test]
+    async fn a_rollback_that_fails_partway_never_counts_the_restores_it_made() {
+        let (dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let systemd = daemon_services::systemd::SystemdAdapter::default();
+
+        // A database in a container, whose restore fails.
+        let db_dir = dir.path().join("srv/db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(db_dir.join("data"), "rows").unwrap();
+        let (mut db, db_strategy) = app_service(&db_dir);
+        db.name = "db".into();
+        db.key = "x:db".into();
+        db.run_by = RunBy::Docker {
+            container: "db".into(),
+        };
+        let db_backup = snapshotter
+            .take(&db, &db_strategy, "manual", 1024, &mut cancel, &progress)
+            .await
+            .unwrap();
+
+        // The two backups of the app the panel lists.
+        let first = backup(&snapshotter, &service, &strategy, true).await;
+        let second = backup(&snapshotter, &service, &strategy, true).await;
+
+        // Two rollbacks put the app's data back, then fail on the database's,
+        // so the panel records neither pre-restore snapshot of the app.
+        let mut safeties = Vec::new();
+        for _ in 0..2 {
+            let (safety, _) = snapshotter
+                .restore_uncounted(
+                    &service,
+                    &strategy,
+                    &second,
+                    &systemd,
+                    &mut cancel,
+                    &progress,
+                )
+                .await
+                .unwrap();
+            snapshotter
+                .restore(
+                    &db,
+                    &db_strategy,
+                    &db_backup.id,
+                    &RefusesToStop,
+                    &mut cancel,
+                    &progress,
+                )
+                .await
+                .unwrap_err();
+            safeties.push(safety.id().to_string());
+            drop(safety);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+
+        // Counted, those two would have pushed out both backups the panel
+        // lists. Uncounted, they're kept beside them.
+        let failed = backup(&snapshotter, &service, &strategy, false).await;
+        assert_eq!(
+            ids(&snapshotter),
+            vec![
+                first,
+                second.clone(),
+                safeties[0].clone(),
+                safeties[1].clone(),
+                failed
+            ]
+        );
+
+        // And go as a failed restore's snapshot does, once as many newer
+        // backups are kept as a backup taken then would have waited for.
+        let third = backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(
+            ids(&snapshotter),
+            vec![
+                second,
+                safeties[0].clone(),
+                safeties[1].clone(),
+                third.clone()
+            ]
+        );
+        let fourth = backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(ids(&snapshotter), vec![third.clone(), fourth.clone()]);
+
+        // A rollback that works counts them once it's done.
+        let (safety, _) = snapshotter
+            .restore_uncounted(
+                &service,
+                &strategy,
+                &fourth,
+                &systemd,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        let marker = snapshotter
+            .service_dir("app")
+            .join(safety.id())
+            .join(NOT_RESTORED);
+        assert!(marker.exists());
+        let safety = safety.count(&progress).await;
+        assert!(!marker.exists());
+        assert_eq!(ids(&snapshotter), vec![third, fourth, safety]);
     }
 
     /// Stops the service only when let, and starts it straight away.
