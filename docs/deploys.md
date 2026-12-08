@@ -134,17 +134,28 @@ naming the host and the settings, never a value.
 
 A token can be unwrapped once and runs out at `expires_at`. One that ran out
 more than 30 seconds (a margin for the clocks being apart) before the deploy
-started, because it waited in the queue too long, fails it in the `env`
-phase without asking OpenBao, saying to deploy again for fresh ones.
+started, by this machine's clock, fails it in the `env` phase without asking
+OpenBao. The deploy waited in the queue too long, or this machine's clock is
+ahead, and nothing has been asked yet that could tell the two apart, so the
+message names both and says to check the clock with `timedatectl status`
+if it happens every time.
+
 OpenBao answers the same for a token that was used and one that ran out
 (HTTP 400, "wrapping token is not valid or does not exist"), so
-`expires_at` tells them apart, by the clock when that answer came: turned
-down more than 30 seconds before it runs out, the token was used by
-something else, and besides failing the deploy the daemon raises a
-`secret_token_used` event naming the app, the host and the settings, never
-a value or a token. Any other refusal (a 403 or 404, from a proxy say, or a
-revoked token), no `expires_at`, or too close to it to tell, says it was used
-or ran out, with no event. A key the
+`expires_at` tells them apart, by the time that answer came. `expires_at`
+is on OpenBao's clock, so that time is the `Date` header OpenBao (or a proxy
+in front of it) answered with, and this machine's clock only when there was
+no `Date` it could read. Turned down more than 30 seconds before it runs
+out, the token was used by something else, and besides failing the deploy
+the daemon raises a `secret_token_used` event naming the app, the host and
+the settings, never a value or a token. When that was decided by this
+machine's clock alone, the message and the event say this machine's clock
+may be behind instead, and how to check it: a token used by something else
+still mustn't go unreported. Any other refusal (a 403 or 404, from a proxy
+say, or a revoked token), no `expires_at`, or too close to it to tell, says
+it was used or ran out, with no event. Whenever the `Date` and this
+machine's clock are more than 30 seconds apart, the message says by how
+much, and how to check the clock. A key the
 secret doesn't have, or one that isn't a single value, fails the deploy the
 same way, naming the setting and the key. A restart reuses the last deploy's
 env file: nothing is fetched again until the next deploy.
