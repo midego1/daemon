@@ -293,8 +293,8 @@ fn kept_note(app: &App, keep: Option<usize>) -> String {
 
 /// Put a snapshot back, stopping and starting the service the way its
 /// manager does where the strategy needs it. With no `keep` (a rollback, or
-/// a panel that predates it) its pre-restore snapshot prunes only backups
-/// beyond the most a panel can ask for.
+/// a panel that predates it) its pre-restore snapshot prunes to the
+/// default, as a backup without one does.
 async fn restore_one(
     app: &App,
     ctx: &JobContext,

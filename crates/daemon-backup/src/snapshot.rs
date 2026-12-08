@@ -38,11 +38,9 @@ pub struct Snapshotter {
     pub disk_high_water_percent: u8,
     /// Backups kept per service when a job doesn't say how many.
     pub retention: usize,
-    /// The number a job sent, set with [`Snapshotter::keeping`]. A restore
-    /// without one (a rollback, or an older panel's) doesn't know what the
-    /// machine keeps, so its pre-restore snapshot prunes only beyond
-    /// [`crate::MAX_KEEP`]: never what a panel could have asked to keep,
-    /// but not without end either.
+    /// The number a job sent, set with [`Snapshotter::keeping`]. A job
+    /// without one, a rollback's restore or an older panel's, keeps
+    /// `retention`, so snapshots never pile up where nothing sends one.
     keep: Option<usize>,
     /// One backup or restore of a service at a time, so a backup finishing
     /// during a restore can't prune the snapshot being restored.
@@ -613,16 +611,10 @@ impl Snapshotter {
         }
 
         progress.phase("pre-restore snapshot", Some(15)).await;
-        // The snapshot being restored is left out of this one's pruning.
-        // Without a number from the job (a rollback, or an older panel), it
-        // prunes only beyond the most a panel can ask a machine to keep.
-        let pruning = Snapshotter {
-            retention: crate::MAX_KEEP,
-            ..self.clone()
-        };
-        // It doesn't count toward those kept until the restore works: the
-        // panel only lists it then.
-        let safety = pruning
+        // The snapshot being restored is left out of this one's pruning, and
+        // this one doesn't count toward those kept until the restore works:
+        // the panel only lists it then.
+        let safety = self
             .take_keeping(
                 service,
                 strategy,
@@ -1733,36 +1725,54 @@ mod tests {
         assert_eq!(ids(&snapshotter).len(), 2);
     }
 
+    /// A backup the panel lists, written straight to disk with no files.
+    fn listed_backup(snapshotter: &Snapshotter, id: &str, created_at: i64) {
+        let dir = snapshotter.service_dir("app").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest {
+            service: "app".into(),
+            id: id.into(),
+            created_at,
+            reason: "scheduled".into(),
+            strategy: "tar".into(),
+            files: vec![],
+            total_bytes: 0,
+            uploaded_to: None,
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
-    async fn a_restore_without_a_number_prunes_only_beyond_ninety() {
+    async fn a_restore_without_a_number_keeps_the_default() {
         let (_dir, _app, service, strategy, snapshotter) = setup("one");
         let (_tx, mut cancel) = watch::channel(false);
         let progress = progress();
 
-        let restoring = snapshotter
+        // The oldest of ten, kept by a panel that once sent 10, and then
+        // restored by a rollback, which sends no number.
+        let mut restoring = snapshotter
             .take(&service, &strategy, "manual", 1024, &mut cancel, &progress)
             .await
             .unwrap();
-        // 90 older backups, as many as a panel can ask a machine to keep.
-        for n in 1..=crate::MAX_KEEP as i64 {
-            let id = format!("{n}-scheduled");
-            let dir = snapshotter.service_dir("app").join(&id);
-            std::fs::create_dir_all(&dir).unwrap();
-            let manifest = Manifest {
-                service: "app".into(),
-                id,
-                created_at: n,
-                reason: "scheduled".into(),
-                strategy: "tar".into(),
-                files: vec![],
-                total_bytes: 0,
-                uploaded_to: None,
-            };
-            std::fs::write(
-                dir.join("manifest.json"),
-                serde_json::to_vec(&manifest).unwrap(),
-            )
-            .unwrap();
+        restoring.created_at -= 100;
+        std::fs::write(
+            snapshotter
+                .service_dir("app")
+                .join(&restoring.id)
+                .join("manifest.json"),
+            serde_json::to_vec(&restoring).unwrap(),
+        )
+        .unwrap();
+        for n in 1..=9 {
+            listed_backup(
+                &snapshotter,
+                &format!("newer-{n}"),
+                restoring.created_at + n,
+            );
         }
 
         let (safety, _) = snapshotter
@@ -1777,13 +1787,64 @@ mod tests {
             .await
             .unwrap();
 
-        // 92 then. The pre-restore snapshot doesn't count until the
-        // restore works, so only the oldest goes; the next backup prunes
-        // back to 90.
-        let kept = ids(&snapshotter);
-        assert_eq!(kept.len(), crate::MAX_KEEP + 1);
-        assert!(!kept.contains(&"1-scheduled".to_string()));
-        assert!(kept.contains(&"2-scheduled".to_string()));
-        assert!(kept.contains(&restoring.id) && kept.contains(&safety));
+        // It prunes back to 7, as before #49, but never the one it restored
+        // from. Its own snapshot counts once the restore has worked.
+        let mut kept = ids(&snapshotter);
+        kept.sort();
+        let mut expected: Vec<String> = (3..=9).map(|n| format!("newer-{n}")).collect();
+        expected.extend([restoring.id, safety]);
+        expected.sort();
+        assert_eq!(kept, expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_restore_without_a_number_keeps_its_snapshot_as_a_backup_would() {
+        let (_dir, _app, mut service, strategy, snapshotter) = setup("one");
+        service.run_by = RunBy::Docker {
+            container: "app".into(),
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        let listed = snapshotter
+            .take(&service, &strategy, "manual", 1024, &mut cancel, &progress)
+            .await
+            .unwrap();
+        // Six newer ones the panel lists, seven in all.
+        let later = listed.created_at + 100;
+        for n in 1..=6 {
+            listed_backup(&snapshotter, &format!("newer-{n}"), later + n);
+        }
+
+        snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &listed.id,
+                &RefusesToStop,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        let safety = snapshotter
+            .list("app")
+            .into_iter()
+            .find(|m| m.reason == "pre-restore")
+            .unwrap()
+            .id;
+
+        // Six newer ones aren't enough for a backup taken then to go.
+        backup(&snapshotter, &service, &strategy, false).await;
+        assert!(ids(&snapshotter).contains(&safety));
+        assert!(ids(&snapshotter).contains(&listed.id));
+
+        // At seven it goes, with the oldest the panel lists.
+        listed_backup(&snapshotter, "newer-7", later + 7);
+        backup(&snapshotter, &service, &strategy, false).await;
+        let mut kept = ids(&snapshotter);
+        kept.sort();
+        let expected: Vec<String> = (1..=7).map(|n| format!("newer-{n}")).collect();
+        assert_eq!(kept, expected);
     }
 }
