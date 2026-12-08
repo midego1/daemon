@@ -38,9 +38,10 @@ pub struct Snapshotter {
     pub disk_high_water_percent: u8,
     /// Backups kept per service when a job doesn't say how many.
     pub retention: usize,
-    /// The number a job sent, set with [`Snapshotter::keeping`]. A job
-    /// without one, a rollback's restore or an older panel's, keeps
-    /// `retention`, so snapshots never pile up where nothing sends one.
+    /// The number a job sent, set with [`Snapshotter::keeping`]. The daemon
+    /// passes the one the panel last sent for the service to a job that
+    /// sends none. Where none was ever sent, `retention` is kept, so
+    /// snapshots never pile up.
     keep: Option<usize>,
     /// One snapshot, restore or prune of a service at a time, so a backup
     /// finishing during a restore can't prune the snapshot being restored.
@@ -2203,8 +2204,8 @@ mod tests {
         let (_tx, mut cancel) = watch::channel(false);
         let progress = progress();
 
-        // The oldest of ten, kept by a panel that once sent 10, and then
-        // restored by a rollback, which sends no number.
+        // The oldest of ten, more than the default, restored where no
+        // number was ever sent.
         let mut restoring = snapshotter
             .take(&service, &strategy, "manual", 1024, &mut cancel, &progress)
             .await
@@ -2238,8 +2239,8 @@ mod tests {
             .await
             .unwrap();
 
-        // It prunes back to 7, as before #49, but never the one it restored
-        // from. Its own snapshot counts once the restore has worked.
+        // It prunes back to 7, but never the one it restored from. Its own
+        // snapshot counts once the restore has worked.
         let mut kept = ids(&snapshotter);
         kept.sort();
         let mut expected: Vec<String> = (3..=9).map(|n| format!("newer-{n}")).collect();

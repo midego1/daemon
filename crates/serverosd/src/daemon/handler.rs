@@ -292,10 +292,10 @@ fn kept_note(app: &App, keep: Option<usize>) -> String {
 }
 
 /// Put a snapshot back, stopping and starting the service the way its
-/// manager does where the strategy needs it. With no `keep` (a rollback, or
-/// a panel that predates it) its pre-restore snapshot prunes to the
-/// default, as a backup without one does. That snapshot counts toward the
-/// backups kept only once the caller counts it.
+/// manager does where the strategy needs it. `keep` is from
+/// [`super::backup_ops::keep_for`]: with none, its pre-restore snapshot
+/// prunes to the default. That snapshot counts toward the backups kept only
+/// once the caller counts it.
 async fn restore_one(
     app: &App,
     ctx: &JobContext,
@@ -1158,8 +1158,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                         service: managed.name.clone(),
                         snapshot: wanted.snapshot.clone(),
                     }))?;
+                    // A rollback sends no number, so it keeps the one the
+                    // panel last sent for the service.
+                    let keep = super::backup_ops::keep_for(&app.state, &managed.name, None);
                     let result =
-                        restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, None)
+                        restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, keep)
                             .await;
                     grant.finish(
                         &result.as_ref().map(|_| ()),
@@ -1427,6 +1430,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
         } => {
             let managed = managed(&app, &service).await?;
+            let keep = super::backup_ops::keep_for(&app.state, &managed.name, keep);
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
@@ -1474,6 +1478,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
         } => {
             let managed = managed(&app, &service).await?;
+            let keep = super::backup_ops::keep_for(&app.state, &managed.name, keep);
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
             let strategy = super::backup_ops::strategy_for(&managed).await?;
