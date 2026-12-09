@@ -1,4 +1,3 @@
-use daemon_core::redact::redact;
 use daemon_protocol::{JobState, JobUpdate};
 use daemon_state::State;
 use std::sync::{Arc, Mutex, RwLock};
@@ -134,7 +133,7 @@ impl Progress {
     pub fn scrub(&self, line: &str) -> String {
         let known = self.known_secrets.read().unwrap_or_else(|p| p.into_inner());
         let known: Vec<&str> = known.iter().map(String::as_str).collect();
-        daemon_core::redact::redact_known(&redact(line), &known)
+        daemon_core::redact::redact_known(line, &known)
     }
 
     /// More values to take out of every line from here on: ones the job

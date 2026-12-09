@@ -44,26 +44,53 @@ pub fn redact(input: &str) -> String {
     out
 }
 
-/// Known values shorter than this are never replaced: they'd match too
-/// much ordinary text.
+/// Known values shorter than this are only replaced where they stand
+/// alone, not inside a longer word or number: `80` in `on :80` goes, in
+/// `8080` it stays.
 pub const MIN_KNOWN_LEN: usize = 4;
 
-/// [`redact`], then every value in `known` wherever it appears. Longer
-/// values go first, so one that contains a shorter one is replaced whole.
+/// Every value in `known` replaced wherever it appears, then [`redact`].
+/// The values are found in the text as it came, so a pattern can't take
+/// half of one first and leave the rest (`password: two words`). Where
+/// two overlap, both go as one.
 pub fn redact_known(input: &str, known: &[&str]) -> String {
-    let mut out = redact(input);
-
-    let mut known: Vec<&str> = known
-        .iter()
-        .copied()
-        .filter(|s| s.len() >= MIN_KNOWN_LEN)
-        .collect();
-    known.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for secret in known {
-        out = out.replace(secret, REDACTED);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for value in known.iter().filter(|v| !v.is_empty()) {
+        for (start, _) in input.match_indices(value) {
+            let end = start + value.len();
+            if value.len() < MIN_KNOWN_LEN && !stands_alone(input, start, end) {
+                continue;
+            }
+            spans.push((start, end));
+        }
     }
+    spans.sort_unstable();
 
-    out
+    let mut out = String::with_capacity(input.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        if end <= at {
+            continue;
+        }
+        if start >= at {
+            out.push_str(&input[at..start]);
+            out.push_str(REDACTED);
+        }
+        at = end;
+    }
+    out.push_str(&input[at..]);
+
+    redact(&out)
+}
+
+/// Whether `input[start..end]` is a word or number of its own, with no
+/// letter or digit right before or after it.
+fn stands_alone(input: &str, start: usize, end: usize) -> bool {
+    let before = input[..start].chars().next_back();
+    let after = input[end..].chars().next();
+    [before, after]
+        .iter()
+        .all(|c| !c.is_some_and(char::is_alphanumeric))
 }
 
 /// The old rule, for jobs that hand over a list of values without saying
@@ -313,8 +340,58 @@ mod tests {
             redact_known("x=abcd-and-more y=abcd", &["abcd", "abcd-and-more"]),
             "x=[redacted] y=[redacted]"
         );
-        // Too short to replace anywhere.
-        assert_eq!(redact_known("on at 80", &["80"]), "on at 80");
+    }
+
+    #[test]
+    fn a_known_value_is_replaced_whole_before_any_pattern_cuts_it_up() {
+        // The password pattern alone takes only the first word.
+        assert_eq!(
+            redact("password: example pass phrase rejected"),
+            "password: [redacted] pass phrase rejected"
+        );
+        assert_eq!(
+            redact_known(
+                "password: example pass phrase rejected",
+                &["example pass phrase"]
+            ),
+            "password: [redacted] rejected"
+        );
+        // A pattern that stops at a quote, halfway through the value.
+        assert_eq!(
+            redact_known("DB_PASSWORD=fake'value-123 set", &["fake'value-123"]),
+            "DB_PASSWORD=[redacted] set"
+        );
+        // Two values that overlap in the text both go.
+        assert_eq!(
+            redact_known("x abcdefghij y", &["abcdefgh", "efghij"]),
+            "x [redacted] y"
+        );
+    }
+
+    #[test]
+    fn a_short_known_value_is_replaced_where_it_stands_alone() {
+        let known = ["zq7", "80"];
+        assert_eq!(
+            redact_known("login as zq7 failed", &known),
+            "login as [redacted] failed"
+        );
+        assert_eq!(redact_known("pw=zq7", &known), "pw=[redacted]");
+        assert_eq!(redact_known("on at 80", &known), "on at [redacted]");
+        // Inside a longer word or number it is left, so the log still reads.
+        assert_eq!(
+            redact_known("zq7abc on port 8080, 1980", &known),
+            "zq7abc on port 8080, 1980"
+        );
+        // Values are looked for in the text as it came, so a short one
+        // never matches inside a `[redacted]` already put in.
+        assert_eq!(
+            redact_known("re: secret-value-here", &["re", "secret-value-here"]),
+            "[redacted]: [redacted]"
+        );
+        assert_eq!(
+            redact_known("dact: secret-value-here", &["dact", "secret-value-here"]),
+            "[redacted]: [redacted]"
+        );
     }
 
     fn secrets_of(vars: &[(&str, &str)]) -> Vec<String> {
@@ -438,5 +515,9 @@ mod tests {
         let line = "Step 7/12 : RUN npm ci -- exited 1";
 
         assert_eq!(redact(line), line);
+        assert_eq!(
+            redact_known(line, &["example pass phrase", "zq7", "q"]),
+            line
+        );
     }
 }
