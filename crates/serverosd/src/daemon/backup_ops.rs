@@ -55,9 +55,9 @@ pub fn secrets(destination: &BackupDestination) -> Vec<String> {
 /// How many of a service's backups a job keeps. A number the panel sends
 /// is remembered for the service, so a job that sends none (a local
 /// backup, and older panels' jobs) prunes to the number the panel last
-/// asked for, never below what it lists. Where no number was ever sent, `None`: the default. One that
-/// can't be read keeps the most a panel can ask for, so it never prunes
-/// what the panel lists.
+/// asked for, never below what it lists. Where no number was ever sent,
+/// `None`: the default. One that can't be read keeps the most a panel can
+/// ask for, so it never prunes what the panel lists.
 ///
 /// It's remembered for `machine`, the id the panel gave the machine when it
 /// was enrolled. Enrolled with another panel, the machine has a new id, so a
