@@ -29,8 +29,9 @@ permissions:
 jobs:
   build:
     name: build (${{ matrix.arch }})
-    # Forks have no secrets and nowhere to publish.
-    if: github.repository == 'serveroshq/daemon'
+    # TEST FORK ONLY (midego1/daemon): built with a throwaway test key, never
+    # a ServerOS release. Upstream keeps serveroshq/daemon here.
+    if: github.repository == 'midego1/daemon'
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -83,7 +84,7 @@ jobs:
 
   sign-and-publish:
     needs: build
-    if: github.repository == 'serveroshq/daemon'
+    if: github.repository == 'midego1/daemon'
     runs-on: ubuntu-24.04
     # Holds the release key and deploy token; once the repo is public it
     # waits for a maintainer's approval and only takes v* tags
@@ -118,7 +119,7 @@ jobs:
             ../target/release/serveros-release manifest \
               --version "$TAG" \
               --channel "$CHANNEL" \
-              --url "https://releases.serveros.com/$TAG/$f" \
+              --url "https://github.com/$REPOSITORY/releases/download/$TAG/$f" \
               --file "$f" --key ../release.key \
               --notes-url "https://github.com/$REPOSITORY/releases/tag/$TAG" \
               > "manifest-$arch.json"
