@@ -137,36 +137,49 @@ async fn take_in_secrets(
     spec.env.extend(values);
 }
 
-/// The event for a one-time token OpenBao turned down before it ran out:
-/// someone else unwrapped it first, so the panel can show it apart from
-/// a failed deploy. The detail and the action are the deploy's own, so
-/// they say when this machine's clock may be the cause instead. It names
-/// the settings, never a value or a token.
-fn secret_token_used(
+/// The event for a one-time token worth looking into in OpenBao's audit
+/// log, so the panel can show it apart from a failed deploy: its kind,
+/// detail and data are the ones `secrets` chose, which never hold anything
+/// OpenBao answered, and the job's scrubber has the last word on the text
+/// and on those data values.
+/// It names the settings, never a value or a token.
+fn secret_token_event(
     service: &str,
     host: &str,
-    settings: &[String],
-    failure: &Failure,
+    event: &daemon_deploy::secrets::TokenEvent,
+    next_step: Option<&str>,
+    scrub: impl Fn(&str) -> String,
 ) -> daemon_protocol::Event {
+    let settings = event.settings.join(", ");
+    let summary = match event.kind {
+        daemon_protocol::EventKind::SecretTokenMismatch => {
+            format!(
+                "A one-time OpenBao token for {settings} wasn't made for the path the panel named"
+            )
+        }
+        _ => format!("A one-time OpenBao token for {settings} was turned down before it ran out"),
+    };
+    // `data.path` is the panel's own path, but it may still hold something
+    // the job knows to be secret, so every value `secrets` added is
+    // scrubbed like the text.
+    let mut data: std::collections::BTreeMap<String, String> = event
+        .data
+        .iter()
+        .map(|(name, value)| (name.clone(), scrub(value)))
+        .collect();
+    data.insert("host".to_string(), host.to_string());
+    data.insert("settings".to_string(), event.settings.join(","));
     daemon_protocol::Event {
-        kind: daemon_protocol::EventKind::SecretTokenUsed,
+        kind: event.kind,
         severity: daemon_protocol::Severity::Warning,
-        summary: format!(
-            "A one-time OpenBao token for {} was turned down before it ran out",
-            settings.join(", ")
-        ),
-        detail: Some(format!(
+        summary: scrub(&summary),
+        detail: Some(scrub(&format!(
             "{}. The deploy of {service} stopped before anything was built.",
-            failure.message
-        )),
+            event.detail
+        ))),
         service: Some(service.to_string()),
-        data: [
-            ("host".to_string(), host.to_string()),
-            ("settings".to_string(), settings.join(",")),
-        ]
-        .into_iter()
-        .collect(),
-        suggested_action: failure.next_step.clone(),
+        data,
+        suggested_action: next_step.map(&scrub),
     }
 }
 
@@ -1012,12 +1025,13 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 match resolved {
                     Ok(values) => take_in_secrets(&ctx.progress, &mut spec, values).await,
                     Err(unresolved) => {
-                        if !unresolved.used.is_empty() {
-                            app.raise(secret_token_used(
+                        if let Some(event) = &unresolved.event {
+                            app.raise(secret_token_event(
                                 &spec.service,
                                 &host,
-                                &unresolved.used,
-                                &unresolved.failure,
+                                event,
+                                unresolved.failure.next_step.as_deref(),
+                                |text| ctx.progress.scrub(text),
                             ))
                             .await;
                         }
@@ -2488,33 +2502,69 @@ mod secret_tests {
     }
 
     #[test]
-    fn the_used_token_event_names_settings_and_never_a_token() {
-        let failure = daemon_jobs::Failure::new(
-            "env",
-            "OpenBao at bao.example.com:8200 turned down the one-time token for API_KEY, DB_PASSWORD before it ran out by this machine's clock: something else unwrapped it first, or this machine's clock is behind",
-        )
-        .with_next_step("Look in OpenBao's audit log for who unwrapped it.");
-        let event = super::secret_token_used(
+    fn a_token_event_names_settings_and_never_a_token() {
+        use daemon_deploy::secrets::TokenEvent;
+        // The job's own scrubber, told one value is secret.
+        let scrub = |text: &str| daemon_core::redact::redact_known(text, &["fake-scrubbed"]);
+        let used = TokenEvent {
+            kind: daemon_protocol::EventKind::SecretTokenUsed,
+            settings: vec!["API_KEY".to_string(), "DB_PASSWORD".to_string()],
+            detail: "OpenBao turned down the one-time token for API_KEY, DB_PASSWORD before it was due to run out".to_string(),
+            data: Default::default(),
+        };
+        let event = super::secret_token_event(
             "web",
             "bao.example.com:8200",
-            &["API_KEY".to_string(), "DB_PASSWORD".to_string()],
-            &failure,
+            &used,
+            Some("Look in OpenBao's audit log for who unwrapped it."),
+            scrub,
         );
         assert_eq!(event.kind, daemon_protocol::EventKind::SecretTokenUsed);
         assert_eq!(event.service.as_deref(), Some("web"));
         assert_eq!(event.data["settings"], "API_KEY,DB_PASSWORD");
         assert_eq!(event.data["host"], "bao.example.com:8200");
-        assert!(event.summary.contains("API_KEY, DB_PASSWORD"));
-        // The deploy's own words, clock and all.
-        assert!(event.detail.as_deref().is_some_and(
-            |d| d.contains("or this machine's clock is behind. The deploy of web stopped")
-        ));
+        assert_eq!(
+            event.summary,
+            "A one-time OpenBao token for API_KEY, DB_PASSWORD was turned down before it ran out"
+        );
+        assert!(event.detail.as_deref().is_some_and(|d| d.ends_with(
+            "before it was due to run out. The deploy of web stopped before anything was built."
+        )));
         assert_eq!(
             event.suggested_action.as_deref(),
             Some("Look in OpenBao's audit log for who unwrapped it.")
         );
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["kind"],
+            "secret_token_used"
+        );
+
+        // Made elsewhere: its own kind, which older panels ignore, with the
+        // path the panel named and why. The job's scrubber still runs.
+        let mismatch = TokenEvent {
+            kind: daemon_protocol::EventKind::SecretTokenMismatch,
+            settings: vec!["API_KEY".to_string()],
+            detail: "the one-time token for API_KEY wasn't made for kv/fake-scrubbed".to_string(),
+            data: [
+                ("path".to_string(), "kv/fake-scrubbed/app".to_string()),
+                ("reason".to_string(), "other_path".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let event =
+            super::secret_token_event("web", "bao.example.com:8200", &mismatch, None, scrub);
         let wire = serde_json::to_value(&event).unwrap();
-        assert_eq!(wire["kind"], "secret_token_used");
+        assert_eq!(wire["kind"], "secret_token_mismatch");
+        // The path the panel named is scrubbed too, not only the text.
+        assert_eq!(wire["data"]["path"], "kv/[redacted]/app");
+        assert_eq!(wire["data"]["reason"], "other_path");
+        assert_eq!(wire["data"]["settings"], "API_KEY");
+        assert_eq!(
+            event.summary,
+            "A one-time OpenBao token for API_KEY wasn't made for the path the panel named"
+        );
+        assert!(!wire.to_string().contains("fake-scrubbed"), "{wire}");
     }
 
     #[test]
