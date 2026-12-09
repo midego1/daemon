@@ -751,6 +751,12 @@ pub enum EventKind {
     /// A deploy's one-time OpenBao token was turned down before it ran
     /// out: someone else unwrapped it first.
     SecretTokenUsed,
+    /// A deploy's one-time OpenBao token wasn't made by reading the path
+    /// the panel named (`data.path`): it was made for another path
+    /// (`data.reason` "other_path") or by `sys/wrapping/wrap`
+    /// ("wrap_route"). It was not unwrapped. Panels that don't know this
+    /// kind ignore it.
+    SecretTokenMismatch,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
