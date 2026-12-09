@@ -103,50 +103,60 @@ token, and sends the tokens:
 - `address` is a plain `https://host[:port]`. `namespace` is optional, and
   only letters, digits, `.`, `_`, `-` and `/`. `kv` is the key-value mount's
   version, 1 or 2 (2 when missing).
-- Each of `wraps` is one secret: its token (letters, digits, `.`, `_` and
-  `-`), when it runs out, and the settings filled from it, setting name to
-  the key in the secret.
+- Each of `wraps` is one secret: its token, when it runs out, the path it
+  was made for, and the settings filled from it, setting name to the key in
+  the secret. OpenBao's tokens are opaque: the daemon only sends one of up
+  to 1024 letters, digits, `.`, `_` and `-`, a limit of its own on what
+  goes into a request header, and trusts nothing for passing it.
 - `expires_at` is in Unix seconds: `creation_time` plus `ttl` from the
   `wrap_info` OpenBao answered the panel with.
-- `path` is optional: the API path the panel asked OpenBao to read to make
-  the token (like `secret/data/apps/web`, without `/v1/`, a leading slash
-  or the namespace). It must come from the panel's own request, never from
-  `creation_path` in OpenBao's answer: a tampered answer would then bring
-  both the token and the path it is checked against. On one line, with no
-  spaces, at most 512 characters, and never `sys/wrapping/wrap`.
+- `path` is required: the API path the panel asked OpenBao to read to make
+  the token, as OpenBao gives it in `creation_path`. That is the decoded
+  path (an ordinary space is a space, not `%20`), relative to the
+  namespace, without `/v1/`, a leading slash or the query string, like
+  `secret/data/apps/web` for KV version 2 or `secret/apps/web` for version
+  1. It must come from the panel's own request, never from `creation_path`
+  in OpenBao's answer: a tampered answer would then bring both the token
+  and the path it is checked against. ServerOS takes at most 512
+  characters, with no control characters or whitespace other than an
+  ordinary space, and never `sys/wrapping/wrap`.
 - A setting can be filled once: not by two secrets, and not by a secret and
   `env` both. Setting names are letters, digits and underscores; keys are
   letters, digits, `.`, `_` and `-`.
 
-A daemon that can do this says `"deploy_secrets": true` in its hello. One
-that doesn't would ignore `secrets` and deploy without those settings, so
-the panel only sends them to a daemon that says so. A daemon that checks
-`path` also says `"deploy_secrets_path": true`. One that doesn't ignores
-`path` and unwraps without asking where the token was made, so the panel
-can send it to either, but only one that says so checks it.
+A daemon that can do this says `"deploy_secrets": true` in its hello, and
+`"deploy_secrets_path": true` for the path check. One that doesn't would
+ignore `secrets` and deploy without those settings, so the panel only sends
+them to a daemon that says so. Every daemon released with `deploy_secrets`
+says both, and the panel sends `path` with every wrap to them, so a wrap
+without one is refused before anything is called, with a message to update
+the panel.
 
 Before anything is snapshotted or built, in the `env` phase, the daemon checks
-all of the above. Then, for each token with a `path`, it asks OpenBao where
-the token was made (`POST {address}/v1/sys/wrapping/lookup`, the token in
-the body, with no sign-in; this doesn't use the token up). It stops the
-deploy, with nothing unwrapped, when the `creation_path` OpenBao answers
-with isn't exactly `path` (OpenBao gives it without the namespace, so
-`path` leaves it out too), when it gives none, when the token was made by
-`sys/wrapping/wrap` (which wraps whatever it is given, not a secret OpenBao
-read), or when the lookup fails. Every token is looked up before any is
-unwrapped, so a token made elsewhere leaves the others unused. A token
-without `path` isn't looked up, as before, unless it looks run out
-(below). Then it unwraps each token once
+all of the above. Then, for each token, it asks OpenBao where the token was
+made (`POST {address}/v1/sys/wrapping/lookup`, the token in the body, with
+no sign-in; this doesn't use the token up). Only a 2xx whose
+`data.creation_path` is exactly `path` goes on. It stops the deploy, with
+nothing unwrapped, when the `creation_path` is anything else, when the
+answer doesn't carry one, when the token was made by `sys/wrapping/wrap`
+(which wraps whatever it is given, not a secret OpenBao read), or when the
+lookup fails. Every token is looked up before any is unwrapped, so a token
+made elsewhere leaves the others unused. Then it unwraps each token once
 (`POST {address}/v1/sys/wrapping/unwrap`, the token in `X-Vault-Token`) and
 adds the values to the deploy's settings. Those two routes on that address
-are all it calls. A redirect is never followed: a standby node of a cluster
-answers with one (HTTP 307), and the deploy stops there with a message
-saying so, so the token never goes anywhere else. Each call gives up after
-15 seconds, and an answer over 1 MiB is refused. The tokens are unwrapped
+are all it calls, both with `X-Vault-Request: true`, so an OpenBao Proxy
+with `require_request_header` lets them through. A proxy in between has to
+pass the token on as it was sent: for OpenBao Proxy, `use_auto_auth_token`
+must not be `"force"`. A redirect is never followed: a standby node of a
+cluster answers with one (HTTP 307), and the deploy stops there with a
+message saying so, so the token never goes anywhere else. Each call gives
+up after 15 seconds. An answer whose body is over 1 MiB, once chunked
+framing is taken off, is refused, as is one over 1 MiB and 64 KiB on the
+wire with its headers. The tokens are unwrapped
 one by one, and the deploy gets the values only when all of them are
 fetched: when a later token fails, the values already fetched are dropped,
 not written anywhere. From there the values are
-settings like any other: in the root-only env file, and scrubbed from the
+settings like any other, and scrubbed from the
 log, the failure and `actions.log`, every one whatever its name (a value
 over several lines line by line too). A value under 4 bytes is only
 scrubbed where it stands on its own, as described under Redaction in
@@ -154,45 +164,80 @@ scrubbed where it stands on its own, as described under Redaction in
 in state.db and from the log, and `actions.log` gets a `deploy.secrets` line
 naming the host and the settings, never a value.
 
+The check covers the path within a namespace only. OpenBao looks a token up
+and unwraps it in the namespace the token was made in, and `creation_path`
+leaves that namespace out, so a token made for the same path in another
+namespace passes it. Where that matters, keep the panel's sign-in to one
+namespace.
+
 A token can be unwrapped once and runs out at `expires_at`. One that ran out
 more than 30 seconds (a margin for the clocks being apart) before the deploy
-started, by this machine's clock, is looked up first, with or without a
-`path`: this machine's clock may be ahead, and a lookup doesn't use the
-token up. When OpenBao still has it, it is unwrapped. When OpenBao says it
-doesn't, that is sorted as below, by OpenBao's `Date`. When OpenBao can't be
-reached or answers anything else, the deploy fails in the `env` phase with
-what went wrong, and says the clock may be ahead and to check it with
-`timedatectl status`.
+started, by this machine's clock, is still looked up: this machine's clock
+may be ahead, and OpenBao settles it. When OpenBao can't be reached or
+answers anything but a 2xx or the refusal below, the deploy fails in the
+`env` phase with what went wrong, and says the clock may be ahead and to
+check it with `timedatectl status`.
 
-OpenBao answers the same for a token that was used and one that ran out
-(HTTP 400, "wrapping token is not valid or does not exist", to a lookup
-or an unwrap), so
-`expires_at` tells them apart, by the time that answer came. `expires_at`
-is on OpenBao's clock, so that time is the `Date` header OpenBao (or a proxy
-in front of it) answered with, and this machine's clock only when there was
-no `Date` it could read. Turned down more than 30 seconds before it runs
-out, the token was used by something else, and besides failing the deploy
-the daemon raises a `secret_token_used` event naming the app, the host and
-the settings, never a value or a token. When that was decided by this
-machine's clock alone, the message and the event say it may be this
-machine's clock being behind instead, and how to check it: a token used by
-something else still mustn't go unreported. The same words with a 403 or
-404 to an unwrap, no `expires_at`, or too close to it to tell, says it was
-used or ran out, with no event. Any other refusal, like a 400 for something
-else (a token an older OpenBao reads differently, say) or a proxy's 403, is
-never called used or run out: it is named with its HTTP status and
-OpenBao's own words, cut short and with the token taken out. A 403 or
-404 to a lookup is named as it is: looking up needs no sign-in, so it comes
-from something in between, like a proxy that only lets unwrap through. Whenever the `Date` and this
-machine's clock are more than 30 seconds apart, the message says by how
-much, and how to check the clock. A key the
+OpenBao answers the same for a token that was used, ran out or was revoked
+(HTTP 400, "wrapping token is not valid or does not exist", to a lookup or
+an unwrap), so the deploy fails saying the token is invalid or unavailable
+and may already have been used. `expires_at` and the time of the answer are
+clues, never proof: the message says how long the token had left, or how
+long before the answer it ran out, by the `Date` header OpenBao (or a proxy
+in front of it) answered with, and by this machine's clock only when there
+was no `Date` it could read. Whenever the two clocks are more than 30
+seconds apart, the message says by how much, and how to check the clock.
+Such a token, and one made for another path or by `sys/wrapping/wrap`, also
+raises a `secret_token_used` event naming the app, the host and the
+settings, never a value or a token, for someone to look into. Any other
+refusal, a 403 or 404 included (OpenBao answers 403 itself when checking a
+token fails, and a proxy may answer either), is named with its HTTP status
+and OpenBao's own words, cut short and with the token taken out. A key the
 secret doesn't have, or one that isn't a single value, fails the deploy the
 same way, naming the setting and the key. A restart reuses the last deploy's
 env file: nothing is fetched again until the next deploy.
 
-Anyone who can deploy an app can read, from inside it, any secret the
-panel's OpenBao sign-in can read. Keep that sign-in's policy to the secrets
-apps need.
+To look into a token, an OpenBao operator needs an
+[audit device](https://openbao.org/docs/audit/) on that OpenBao, with
+`log_raw` off. It records the panel's wrapped read and each lookup and
+unwrap, with tokens and values hashed: they can be matched by path, time
+and the machine's address, or by a value hashed with `sys/audit-hash`.
+Finding an unwrap says that the token was used, not who used it, and
+finding none proves nothing when the device doesn't cover every node or
+path.
+
+The panel owns everything about its own OpenBao sign-in: logging in (with
+AppRole, say), renewing or signing in again before its token runs out,
+rotating its credentials and revoking them. It wraps fresh tokens for each
+deploy, as late as it can, with a TTL that covers waiting in the queue and
+all the lookups and unwraps. The daemon has no sign-in of its own. Anyone
+who can deploy an app can read, from inside it, any secret the panel's
+sign-in can read, so keep its policy to `read` on the exact paths apps
+need, and make it wrap them:
+
+```hcl
+path "secret/data/apps/web" {
+  capabilities     = ["read"]
+  min_wrapping_ttl = "1m"
+  max_wrapping_ttl = "15m"
+}
+```
+
+The daemon trusts the public certificate authorities built into it, not
+the machine's own trust store, and has no client certificate. An OpenBao
+whose certificate comes from a private CA, or whose listener requires a
+client certificate, can't be called directly: put something with a
+publicly trusted certificate in front of it.
+
+Wrapping protects a value up to the unwrap. After it, the value is a
+setting like any other, so it also lives where settings live: in the app's
+env file (mode 0600, owned by the `serveros` account when there is one),
+in Docker's container configuration (which `docker inspect` shows to
+anyone who can use Docker), in `compose.previous.env` while a Compose
+deploy replaces the stack, and in anything Compose interpolates it into.
+A container name made from a setting ends up in state.db. A value that
+must stay in a file only shouldn't be a setting: mount it into the
+container as a file instead.
 
 ### Using the same image again
 
