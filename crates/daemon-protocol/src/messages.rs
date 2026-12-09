@@ -757,6 +757,11 @@ pub enum EventKind {
     /// ("wrap_route"). It was not unwrapped. Panels that don't know this
     /// kind ignore it.
     SecretTokenMismatch,
+    /// OpenBao said a deploy's one-time token is invalid or unavailable,
+    /// and it didn't have time left by the clue (`secret_token_used` is
+    /// raised when it did): it may have run out, been revoked, or been
+    /// used. Panels that don't know this kind ignore it.
+    SecretTokenInvalid,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1882,9 +1887,9 @@ fn default_kv_version() -> u8 {
 pub struct SecretWrap {
     pub token: WrapToken,
     /// When the token runs out, in Unix seconds: OpenBao's `creation_time`
-    /// plus `ttl` from the `wrap_info` it answered the panel with. A token
-    /// OpenBao turns down before then was used by someone else, which is
-    /// worth an event of its own; after it, it only ran out.
+    /// plus `ttl` from the `wrap_info` it answered the panel with. When
+    /// OpenBao turns a token down, this is a clue to whether it was used or
+    /// ran out, never proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     /// The API path the panel asked OpenBao to read to make the token, like

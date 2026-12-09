@@ -157,6 +157,9 @@ fn secret_token_event(
                 "A one-time OpenBao token for {settings} wasn't made for the path the panel named"
             )
         }
+        daemon_protocol::EventKind::SecretTokenInvalid => {
+            format!("OpenBao says the one-time token for {settings} is invalid or unavailable")
+        }
         _ => format!("A one-time OpenBao token for {settings} was turned down before it ran out"),
     };
     // `data.path` is the panel's own path, but it may still hold something
@@ -2565,6 +2568,21 @@ mod secret_tests {
             "A one-time OpenBao token for API_KEY wasn't made for the path the panel named"
         );
         assert!(!wire.to_string().contains("fake-scrubbed"), "{wire}");
+
+        // Turned down without time left by the clue: its own kind too.
+        let invalid = TokenEvent {
+            kind: daemon_protocol::EventKind::SecretTokenInvalid,
+            ..used
+        };
+        let event = super::secret_token_event("web", "bao.example.com:8200", &invalid, None, scrub);
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["kind"],
+            "secret_token_invalid"
+        );
+        assert_eq!(
+            event.summary,
+            "OpenBao says the one-time token for API_KEY, DB_PASSWORD is invalid or unavailable"
+        );
     }
 
     #[test]
