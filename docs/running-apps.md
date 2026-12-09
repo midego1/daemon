@@ -240,7 +240,8 @@ themselves, and a token under any name doesn't. The job as state.db keeps
 it has every setting's value removed.
 
 The same values are taken out of a failed deploy's message and output, of
-what `actions.log` says about it, and of the proxy note in its result. They
+what `actions.log` says about it (the target and the note), and of the
+proxy note and snapshot names in its result. They
 are matched as they appear in the text before anything else is hidden, so a
 password with spaces in it goes whole. What a scrub can't catch:
 
@@ -253,6 +254,10 @@ password with spaces in it goes whole. What a scrub can't catch:
   cut in two keeps it readable.
 - Output read later by another job, such as an app's logs, which doesn't
   know the deploy's values.
+- Names Docker Compose makes from the settings. If a Compose file uses a
+  setting in a container name, that name is kept as it is in the list of
+  services ServerOS manages, and in snapshot folders and manifests. Only
+  the deploy that knows the value hides it.
 
 The live log reaches the panel in order and whole: when the link to the
 panel is behind, lines wait for the next update instead of being dropped.

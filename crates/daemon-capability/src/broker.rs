@@ -33,14 +33,6 @@ impl std::fmt::Debug for Grant {
 }
 
 impl Grant {
-    /// The note [`Grant::finish`] writes goes through `scrub` first: a
-    /// job's known values (settings fetched from OpenBao, say) never
-    /// reach actions.log, which only applies the usual patterns.
-    pub fn scrubbed_with(mut self, scrub: Scrub) -> Self {
-        self.scrub = Some(scrub);
-        self
-    }
-
     pub fn finish<E: std::fmt::Display>(self, result: &Result<(), E>, note: Option<&str>) {
         let duration = Some(self.started.elapsed());
         let (outcome, message) = match result {
@@ -54,19 +46,23 @@ impl Grant {
             ),
         };
 
-        let message = match (message, &self.scrub) {
-            (Some(m), Some(scrub)) => Some(scrub(&m)),
-            (message, _) => message,
-        };
+        let message = message.map(|m| scrubbed(self.scrub.as_ref(), m));
 
         let _ = self.audit.record(Entry {
             actor: &self.request.actor,
             action: self.request.operation.verb(),
-            target: &self.request.operation.target(),
+            target: &scrubbed(self.scrub.as_ref(), self.request.operation.target()),
             outcome,
             duration,
             note: message.as_deref(),
         });
+    }
+}
+
+fn scrubbed(scrub: Option<&Scrub>, text: String) -> String {
+    match scrub {
+        Some(scrub) => scrub(&text),
+        None => text,
     }
 }
 
@@ -148,6 +144,18 @@ impl Broker {
     }
 
     pub fn authorize(&self, request: Request) -> Result<Grant, Denied> {
+        self.authorize_with(request, None)
+    }
+
+    /// [`Broker::authorize`] for a job: every target and note it writes to
+    /// actions.log (started, refused, finished) goes through `scrub`, which
+    /// takes out the job's known values. The policy sees the operation as is.
+    pub fn authorize_scrubbed(&self, request: Request, scrub: Scrub) -> Result<Grant, Denied> {
+        self.authorize_with(request, Some(scrub))
+    }
+
+    fn authorize_with(&self, request: Request, scrub: Option<Scrub>) -> Result<Grant, Denied> {
+        let target = scrubbed(scrub.as_ref(), request.operation.target());
         let state = self.state.read().unwrap_or_else(|p| p.into_inner());
 
         if let Some(reason) = self.first_failing_check(&request, &state) {
@@ -156,10 +164,10 @@ impl Broker {
             let _ = self.audit.record(Entry {
                 actor: &request.actor,
                 action: request.operation.verb(),
-                target: &request.operation.target(),
+                target: &target,
                 outcome: Outcome::Refused,
                 duration: None,
-                note: Some(&explanation),
+                note: Some(&scrubbed(scrub.as_ref(), explanation.clone())),
             });
 
             return Err(Denied {
@@ -173,7 +181,7 @@ impl Broker {
         let _ = self.audit.record(Entry {
             actor: &request.actor,
             action: request.operation.verb(),
-            target: &request.operation.target(),
+            target: &target,
             outcome: Outcome::Started,
             duration: None,
             note: None,
@@ -183,7 +191,7 @@ impl Broker {
             request,
             audit: Arc::clone(&self.audit),
             started: std::time::Instant::now(),
-            scrub: None,
+            scrub,
         })
     }
 
@@ -295,21 +303,32 @@ mod tests {
     fn a_scrubbed_grant_writes_no_known_value_to_actions_log() {
         let dir = tempfile::tempdir().unwrap();
         let broker = broker(dir.path());
+        let scrub: Scrub = Arc::new(|text| text.replace("example pass phrase", "[redacted]"));
+        let snapshot = || {
+            request(
+                Operation::Data(DataOp::Snapshot {
+                    service: "app-example pass phrase-1".into(),
+                }),
+                false,
+            )
+        };
 
         let grant = broker
-            .authorize(request(Operation::Machine(MachineOp::ListUnits), false))
-            .unwrap()
-            .scrubbed_with(Arc::new(|text| {
-                text.replace("example pass phrase", "[redacted]")
-            }));
-        grant.finish(
-            &Err("health: container app-example pass phrase-1 exited"),
-            Some("compose"),
-        );
+            .authorize_scrubbed(snapshot(), Arc::clone(&scrub))
+            .unwrap();
+        grant.finish(&Err("container app-example pass phrase-1 exited"), None);
+        broker.set_read_only(true);
+        assert!(broker.authorize_scrubbed(snapshot(), scrub).is_err());
 
         let lines = log_lines(dir.path());
-        assert!(!lines[1].contains("pass phrase"), "{}", lines[1]);
-        assert!(lines[1].contains("container app-[redacted]-1 exited (compose)"));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("started"));
+        assert!(lines[1].contains("container app-[redacted]-1 exited"));
+        assert!(lines[2].contains("refused"));
+        for line in &lines {
+            assert!(!line.contains("pass phrase"), "{line}");
+            assert!(line.contains("app-[redacted]-1"), "{line}");
+        }
     }
 
     #[test]
