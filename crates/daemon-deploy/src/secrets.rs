@@ -1411,7 +1411,7 @@ mod tests {
 
     #[test]
     fn a_long_piece_of_the_token_is_taken_out_too() {
-        let token = "s.urq6cjGvefxW5iniPoyVc6Rt.OS0wAr";
+        let token = "test-token-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123";
         let body = format!(
             r#"{{"errors":["bad token {token}, prefix {} and suffix {}, short {}"]}}"#,
             &token[..25],
