@@ -134,11 +134,12 @@ async fn take_in_secrets(
     spec.env.extend(values);
 }
 
-/// The event for a one-time token OpenBao turned down before it ran out:
-/// someone else unwrapped it first, so the panel can show it apart from
-/// a failed deploy. The detail and the action are the deploy's own, so
-/// they say when this machine's clock may be the cause instead. It names
-/// the settings, never a value or a token.
+/// The event for a one-time token worth looking into in OpenBao's audit
+/// log: one OpenBao says is invalid or unavailable (used, run out or
+/// revoked look the same), or one made for another path, so the panel can
+/// show it apart from a failed deploy. The detail and the action are the
+/// deploy's own, with the expiry and clocks as clues. It names the
+/// settings, never a value or a token.
 fn secret_token_used(
     service: &str,
     host: &str,
@@ -149,7 +150,7 @@ fn secret_token_used(
         kind: daemon_protocol::EventKind::SecretTokenUsed,
         severity: daemon_protocol::Severity::Warning,
         summary: format!(
-            "A one-time OpenBao token for {} was turned down before it ran out",
+            "A one-time OpenBao token for {} needs looking into in OpenBao's audit log",
             settings.join(", ")
         ),
         detail: Some(format!(
@@ -958,11 +959,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 match resolved {
                     Ok(values) => take_in_secrets(&ctx.progress, &mut spec, values).await,
                     Err(unresolved) => {
-                        if !unresolved.used.is_empty() {
+                        if !unresolved.investigate.is_empty() {
                             app.raise(secret_token_used(
                                 &spec.service,
                                 &host,
-                                &unresolved.used,
+                                &unresolved.investigate,
                                 &unresolved.failure,
                             ))
                             .await;
@@ -2335,12 +2336,12 @@ mod secret_tests {
     }
 
     #[test]
-    fn the_used_token_event_names_settings_and_never_a_token() {
+    fn the_token_event_names_settings_and_never_a_token() {
         let failure = daemon_jobs::Failure::new(
             "env",
-            "OpenBao at bao.example.com:8200 turned down the one-time token for API_KEY, DB_PASSWORD before it ran out by this machine's clock: something else unwrapped it first, or this machine's clock is behind",
+            "OpenBao at bao.example.com:8200 says the one-time token for API_KEY, DB_PASSWORD is invalid or unavailable: it may already have been used. By this machine's clock it still had 200 seconds to go",
         )
-        .with_next_step("Look in OpenBao's audit log for who unwrapped it.");
+        .with_next_step("Ask an OpenBao operator to look for this token's wrap and any unwrap of it in OpenBao's audit log, then deploy again for fresh tokens.");
         let event = super::secret_token_used(
             "web",
             "bao.example.com:8200",
@@ -2352,14 +2353,15 @@ mod secret_tests {
         assert_eq!(event.data["settings"], "API_KEY,DB_PASSWORD");
         assert_eq!(event.data["host"], "bao.example.com:8200");
         assert!(event.summary.contains("API_KEY, DB_PASSWORD"));
-        // The deploy's own words, clock and all.
-        assert!(event.detail.as_deref().is_some_and(
-            |d| d.contains("or this machine's clock is behind. The deploy of web stopped")
-        ));
-        assert_eq!(
-            event.suggested_action.as_deref(),
-            Some("Look in OpenBao's audit log for who unwrapped it.")
-        );
+        // The deploy's own words, clues and all.
+        assert!(event
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("still had 200 seconds to go. The deploy of web stopped")));
+        assert!(event
+            .suggested_action
+            .as_deref()
+            .is_some_and(|a| a.starts_with("Ask an OpenBao operator")));
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(wire["kind"], "secret_token_used");
     }

@@ -60,8 +60,9 @@ pub struct Hello {
     pub deploy_secrets: Option<bool>,
     /// Whether a wrap's `path` is checked before its token is unwrapped:
     /// OpenBao is asked where the token was made (`sys/wrapping/lookup`),
-    /// and a token made anywhere else is refused. Missing from daemons
-    /// that would ignore `path` and unwrap without asking.
+    /// and a token made anywhere else, or sent without a `path`, is refused.
+    /// Missing from daemons that would ignore `path` and unwrap without
+    /// asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_secrets_path: Option<bool>,
 }
@@ -747,8 +748,10 @@ pub enum EventKind {
     DaemonRestarted,
     ClockSkew,
     PreExisting,
-    /// A deploy's one-time OpenBao token was turned down before it ran
-    /// out: someone else unwrapped it first.
+    /// A deploy's one-time OpenBao token is worth looking into in
+    /// OpenBao's audit log: OpenBao says it is invalid or unavailable (it
+    /// may have been used), or it was made for another path. The name is
+    /// kept for the panels that know it.
     SecretTokenUsed,
 }
 
@@ -1693,18 +1696,19 @@ fn default_kv_version() -> u8 {
 pub struct SecretWrap {
     pub token: WrapToken,
     /// When the token runs out, in Unix seconds: OpenBao's `creation_time`
-    /// plus `ttl` from the `wrap_info` it answered the panel with. A token
-    /// OpenBao turns down before then was used by someone else, which is
-    /// worth an event of its own; after it, it only ran out.
+    /// plus `ttl` from the `wrap_info` it answered the panel with. When
+    /// OpenBao turns a token down, this is a clue to whether it was used or
+    /// ran out, never proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     /// The API path the panel asked OpenBao to read to make the token, like
     /// `secret/data/apps/web`: the path in its own request, never the
     /// `creation_path` OpenBao answered with, since a tampered answer would
-    /// then bring both the token and the path to check it against. When
-    /// it's given, OpenBao is asked where the token was made before it is
-    /// unwrapped, and anything else is refused. Missing, the token is
-    /// unwrapped without asking, as before.
+    /// then bring both the token and the path to check it against. OpenBao
+    /// is asked where the token was made before it is unwrapped, and
+    /// anything else is refused, as is a token without a path: every
+    /// released daemon with `deploy_secrets` also says
+    /// `deploy_secrets_path`, and the panel always sends one to those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub env: BTreeMap<String, String>,
