@@ -135,7 +135,8 @@ with isn't exactly `path` (OpenBao gives it without the namespace, so
 `sys/wrapping/wrap` (which wraps whatever it is given, not a secret OpenBao
 read), or when the lookup fails. Every token is looked up before any is
 unwrapped, so a token made elsewhere leaves the others unused. A token
-without `path` isn't looked up, as before, unless it looks run out (below). Then it unwraps each token once
+without `path` isn't looked up, as before, unless it looks run out
+(below). Then it unwraps each token once
 (`POST {address}/v1/sys/wrapping/unwrap`, the token in `X-Vault-Token`) and
 adds the values to the deploy's settings. Those two routes on that address
 are all it calls. A redirect is never followed: a standby node of a cluster
