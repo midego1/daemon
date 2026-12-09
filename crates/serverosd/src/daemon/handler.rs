@@ -404,6 +404,12 @@ fn deploy_targets(app: &App, spec: &daemon_protocol::DeploySpec) -> Vec<ManagedS
 async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
     let actor = actor_of(&ctx);
     let confirmed = ctx.command.confirmed;
+    // What a grant writes to actions.log is scrubbed as the job's log is,
+    // including values the job only learns while running.
+    let scrub: daemon_capability::Scrub = {
+        let progress = ctx.progress.clone();
+        Arc::new(move |text: &str| progress.scrub(text))
+    };
     let authorize = |op: Operation| {
         app.broker
             .authorize(Request {
@@ -411,6 +417,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 operation: op,
                 confirmed,
             })
+            .map(|grant| grant.scrubbed_with(Arc::clone(&scrub)))
             .map_err(denied)
     };
     let job = ctx.command.job.clone();
@@ -1083,9 +1090,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             };
             let reload_app = Arc::clone(&app);
             let reload_actor = actor.clone();
+            let reload_scrub = Arc::clone(&scrub);
             let reload = move |wanted: daemon_protocol::ReleaseReload| -> daemon_deploy::native::ReloadFuture {
                 let app = Arc::clone(&reload_app);
                 let actor = reload_actor.clone();
+                let scrub = Arc::clone(&reload_scrub);
                 Box::pin(async move {
                     let target = managed(&app, &wanted.service).await?;
                     let service = target.name.clone();
@@ -1102,6 +1111,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                             operation: Operation::Service(op),
                             confirmed,
                         })
+                        .map(|grant| grant.scrubbed_with(scrub))
                         .map_err(denied)?;
                     let result = lifecycle(&target, Some(wanted.action), None).await.map(|_| ());
                     grant.finish(&result, None);

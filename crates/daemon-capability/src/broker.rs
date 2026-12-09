@@ -14,10 +14,14 @@ pub struct Request {
     pub confirmed: bool,
 }
 
+/// Takes known values out of a note before actions.log gets it.
+pub type Scrub = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct Grant {
     pub request: Request,
     audit: Arc<AuditLog>,
     started: std::time::Instant,
+    scrub: Option<Scrub>,
 }
 
 impl std::fmt::Debug for Grant {
@@ -29,6 +33,14 @@ impl std::fmt::Debug for Grant {
 }
 
 impl Grant {
+    /// The note [`Grant::finish`] writes goes through `scrub` first: a
+    /// job's known values (settings fetched from OpenBao, say) never
+    /// reach actions.log, which only applies the usual patterns.
+    pub fn scrubbed_with(mut self, scrub: Scrub) -> Self {
+        self.scrub = Some(scrub);
+        self
+    }
+
     pub fn finish<E: std::fmt::Display>(self, result: &Result<(), E>, note: Option<&str>) {
         let duration = Some(self.started.elapsed());
         let (outcome, message) = match result {
@@ -40,6 +52,11 @@ impl Grant {
                     None => e.to_string(),
                 }),
             ),
+        };
+
+        let message = match (message, &self.scrub) {
+            (Some(m), Some(scrub)) => Some(scrub(&m)),
+            (message, _) => message,
         };
 
         let _ = self.audit.record(Entry {
@@ -166,6 +183,7 @@ impl Broker {
             request,
             audit: Arc::clone(&self.audit),
             started: std::time::Instant::now(),
+            scrub: None,
         })
     }
 
@@ -271,6 +289,27 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("file.read") && lines[0].contains("started"));
         assert!(lines[1].contains("ok") && lines[1].contains("412 bytes"));
+    }
+
+    #[test]
+    fn a_scrubbed_grant_writes_no_known_value_to_actions_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker(dir.path());
+
+        let grant = broker
+            .authorize(request(Operation::Machine(MachineOp::ListUnits), false))
+            .unwrap()
+            .scrubbed_with(Arc::new(|text| {
+                text.replace("example pass phrase", "[redacted]")
+            }));
+        grant.finish(
+            &Err("health: container app-example pass phrase-1 exited"),
+            Some("compose"),
+        );
+
+        let lines = log_lines(dir.path());
+        assert!(!lines[1].contains("pass phrase"), "{}", lines[1]);
+        assert!(lines[1].contains("container app-[redacted]-1 exited (compose)"));
     }
 
     #[test]

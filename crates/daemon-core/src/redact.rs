@@ -17,70 +17,80 @@ static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
+/// The usual patterns taken out: a password after its name, a bearer
+/// token, a URL's password, keys with a known prefix, a PEM key's body.
+/// The name, the punctuation and what follows are kept.
 pub fn redact(input: &str) -> String {
-    let mut out = input.to_string();
-
-    for pattern in PATTERNS.iter() {
-        out = pattern
-            .replace_all(&out, |caps: &regex::Captures| {
-                let key = caps.name("key").map(|m| m.as_str()).unwrap_or("");
-                let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                let secret = caps.name("secret").map(|m| m.as_str()).unwrap_or("");
-
-                let start = caps.name("secret").map(|m| m.start()).unwrap_or(0)
-                    - caps.get(0).map(|m| m.start()).unwrap_or(0);
-                let tail = &whole[start + secret.len()..];
-
-                if key.is_empty() {
-                    format!("{REDACTED}{tail}")
-                } else {
-                    let sep = &whole[key.len()..start];
-                    format!("{key}{sep}{REDACTED}{tail}")
-                }
-            })
-            .into_owned();
-    }
-
-    out
+    replace(input, pattern_spans(input))
 }
 
-/// Known values shorter than this are only replaced where they stand
-/// alone, not inside a longer word or number: `80` in `on :80` goes, in
-/// `8080` it stays.
+/// Where each pattern finds a secret in `input`, all against the text as
+/// it came, so one pattern's `[redacted]` never hides another's match.
+fn pattern_spans(input: &str) -> Vec<(usize, usize)> {
+    PATTERNS
+        .iter()
+        .flat_map(|pattern| pattern.captures_iter(input))
+        .filter_map(|caps| caps.name("secret"))
+        .map(|secret| (secret.start(), secret.end()))
+        .collect()
+}
+
+/// Known values shorter than this many bytes are only replaced where they
+/// stand alone: no letter or digit (in any script) right before or after
+/// them. `80` in `on :80` and `zq7` in `pw=zq7` go; in `8080` or `zq7abc`
+/// they stay, so a short value printed straight against letters or digits
+/// is not caught. `_`, punctuation and accents that are separate
+/// characters count as a break, so `zq7` also goes from `zq7_old`.
 pub const MIN_KNOWN_LEN: usize = 4;
 
-/// Every value in `known` replaced wherever it appears, then [`redact`].
-/// The values are found in the text as it came, so a pattern can't take
-/// half of one first and leave the rest (`password: two words`). Where
-/// two overlap, both go as one.
+/// Every value in `known` and every pattern match replaced, found in the
+/// text as it came and replaced once. A pattern can't take half of a
+/// value first and leave the rest (`password: two words`), and a value
+/// can't hide the name a pattern needs (`db_password=…` with
+/// `db_password` known). Where matches overlap or touch, they go as one.
 pub fn redact_known(input: &str, known: &[&str]) -> String {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for value in known.iter().filter(|v| !v.is_empty()) {
-        for (start, _) in input.match_indices(value) {
+    let mut known: Vec<&str> = known.iter().copied().filter(|v| !v.is_empty()).collect();
+    known.sort_unstable();
+    known.dedup();
+
+    let mut spans = pattern_spans(input);
+    for value in known {
+        let step = value.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0;
+        // Every start, also one inside the last match (`abab` in `ababab`).
+        while let Some(found) = input[from..].find(value) {
+            let start = from + found;
             let end = start + value.len();
-            if value.len() < MIN_KNOWN_LEN && !stands_alone(input, start, end) {
-                continue;
+            if value.len() >= MIN_KNOWN_LEN || stands_alone(input, start, end) {
+                spans.push((start, end));
             }
-            spans.push((start, end));
+            from = start + step;
         }
     }
+    replace(input, spans)
+}
+
+/// `input` with each span, merged where they overlap or touch, replaced
+/// by one [`REDACTED`].
+fn replace(input: &str, mut spans: Vec<(usize, usize)>) -> String {
     spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
 
     let mut out = String::with_capacity(input.len());
     let mut at = 0;
-    for (start, end) in spans {
-        if end <= at {
-            continue;
-        }
-        if start >= at {
-            out.push_str(&input[at..start]);
-            out.push_str(REDACTED);
-        }
+    for (start, end) in merged {
+        out.push_str(&input[at..start]);
+        out.push_str(REDACTED);
         at = end;
     }
     out.push_str(&input[at..]);
-
-    redact(&out)
+    out
 }
 
 /// Whether `input[start..end]` is a word or number of its own, with no
@@ -366,6 +376,29 @@ mod tests {
             redact_known("x abcdefghij y", &["abcdefgh", "efghij"]),
             "x [redacted] y"
         );
+    }
+
+    #[test]
+    fn a_known_value_does_not_hide_another_secret_from_the_patterns() {
+        // The known value is the label the password pattern needs.
+        assert_eq!(
+            redact_known("db_password=example-pw-9", &["db_password"]),
+            "[redacted]=[redacted]"
+        );
+        assert_eq!(
+            redact_known(
+                "fake-header Authorization: Bearer example.token",
+                &["fake-header Authorization"]
+            ),
+            "[redacted]: Bearer [redacted]"
+        );
+    }
+
+    #[test]
+    fn a_value_that_overlaps_itself_is_replaced_every_time() {
+        // `abab` turns up at 0 and at 2; the second starts inside the first.
+        assert_eq!(redact_known("x ababab y", &["abab"]), "x [redacted] y");
+        assert_eq!(redact_known("é-é-é", &["é-é", "é-é"]), "[redacted]");
     }
 
     #[test]

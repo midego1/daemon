@@ -144,7 +144,12 @@ impl Progress {
             .known_secrets
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        known.extend(values.into_iter().filter(|v| !v.is_empty()));
+        for value in values {
+            // A value already there is looked for once, however often it's added.
+            if !value.is_empty() && !known.contains(&value) {
+                known.push(value);
+            }
+        }
     }
 
     /// A live update. One with log lines waits a moment for room and is
@@ -181,6 +186,8 @@ mod tests {
             "connecting with fetched-value-1"
         );
         progress.add_secrets(["fetched-value-1".to_string(), String::new()]);
+        progress.add_secrets(["fetched-value-1".to_string()]);
+        assert_eq!(*progress.known_secrets.read().unwrap(), ["fetched-value-1"]);
 
         // Every copy of the job's progress scrubs it, so output tails do too.
         assert_eq!(
