@@ -28,10 +28,9 @@ const PHASE: &str = "env";
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_BODY: usize = 1024 * 1024;
 
-/// How far this machine's clock and OpenBao's may be apart: a token turned
-/// down sooner than this before its expiry may already have been used, and
-/// one this long past it by this machine's clock is looked up before it is
-/// unwrapped, so OpenBao's clock settles it. Clocks further apart than
+/// How far this machine's clock and OpenBao's may be apart: a token this
+/// long past its expiry by this machine's clock is looked up before it is
+/// unwrapped, so OpenBao's clock settles it, and clocks further apart than
 /// this, by the `Date` OpenBao answered with, are named in the message.
 const CLOCK_MARGIN_SECS: i64 = 30;
 
@@ -43,9 +42,9 @@ const AUDIT: &str = "Ask an OpenBao operator to look for this token's wrap and a
 const CHECK_CLOCK: &str =
     "check it with `timedatectl status`, which should say \"System clock synchronized: yes\"";
 
-/// What OpenBao answers (HTTP 400) for a wrapping token it no longer has,
-/// whether it was used or ran out. Anything else turned down (a proxy's
-/// 403 or 404, a revoked token) says nothing about who used it.
+/// What OpenBao answers (HTTP 400) for a wrapping token it doesn't take, to
+/// a lookup and an unwrap alike, whether it was used, ran out, was revoked
+/// or never existed: nothing in the answer tells those apart.
 const NOT_VALID: &str = "wrapping token is not valid or does not exist";
 
 /// The most of OpenBao's own words, or of a connection error, repeated in
@@ -100,9 +99,10 @@ impl From<Failure> for Unresolved {
 
 /// A token worth looking into in OpenBao's audit log. `kind` is
 /// `secret_token_used` only for a token OpenBao turned down before it ran
-/// out, as panels that know that kind read it, and `secret_token_mismatch`
-/// for one made for another path. `detail` and `data` are this daemon's
+/// out by the clue, as panels that know that kind read it, and
+/// `secret_token_mismatch` for one made for another path. `detail` and `data` are this daemon's
 /// own words and the panel's own path, never anything OpenBao answered.
+/// Any other token OpenBao doesn't take raises `secret_token_invalid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenEvent {
     pub kind: EventKind,
@@ -564,9 +564,9 @@ pub fn read(
 
 /// The answers that say nothing about where a token was made or what it
 /// holds, to a lookup or an unwrap alike: a redirect, which isn't
-/// followed, and a token OpenBao says it doesn't have, as used or run out
-/// when that can be told. `None` for any other answer, which the caller
-/// names with OpenBao's own words.
+/// followed, and a token OpenBao says it doesn't take, which is worth
+/// looking into. `None` for any other answer, which the caller names with
+/// OpenBao's own words.
 fn refused(
     host: &str,
     wrap: &SecretWrap,
@@ -590,85 +590,49 @@ fn refused(
     // Only OpenBao's own 400 "not valid" says it doesn't take the token.
     // The same words with a 403 or 404 (from something in front of it, say)
     // are named by the caller as they are.
-    if status == 400
-        && first_error(body).is_some_and(|e| e.to_ascii_lowercase().contains(NOT_VALID))
+    if status != 400
+        || !first_error(body).is_some_and(|e| e.to_ascii_lowercase().contains(NOT_VALID))
     {
-        // OpenBao says the same for a token that was used, ran out or
-        // never existed. The expiry the panel sent tells the first two
-        // apart.
-        let now = clocks.now();
-        let note = clocks.note();
-        return Some(match wrap.expires_at {
-            // By OpenBao's own clock, it hadn't run out.
-            Some(t) if now + CLOCK_MARGIN_SECS < t && clocks.openbao.is_some() => {
-                Unresolved {
-                    failure: Failure::new(
-                        PHASE,
-                        format!(
-                            "OpenBao at {host} turned down the one-time token for {names} while it still had time left: it may already have been used, or OpenBao turned it down for another reason, such as a revoked token{note}"
-                        ),
-                    )
-                    .with_next_step(AUDIT),
-                    event: Some(Box::new(TokenEvent::new(EventKind::SecretTokenUsed, wrap, turned_down(&names)))),
-                }
-            }
-            // By this machine's clock only, which may be behind. Still an
-            // event: a token that may have been used mustn't go unreported.
-            Some(t) if now + CLOCK_MARGIN_SECS < t => Unresolved {
-                failure: Failure::new(
-                    PHASE,
-                    format!(
-                        "OpenBao at {host} turned down the one-time token for {names} while it still had time left by this machine's clock: it may already have been used, OpenBao turned it down for another reason, or this machine's clock is behind"
-                    ),
-                )
-                .with_next_step(format!(
-                    "{AUDIT} If nothing used it, this machine's clock may be behind: {CHECK_CLOCK}."
-                )),
-                event: Some(Box::new(TokenEvent::new(EventKind::SecretTokenUsed, wrap, turned_down(&names)))),
-            },
-            Some(t) if now >= t => ran_out(&names, clocks).into(),
-            _ => Failure::new(
-                PHASE,
-                format!(
-                    "OpenBao at {host} no longer has the one-time token for {names}: it was used already or it ran out{note}"
-                ),
-            )
-            .with_next_step(
-                "Deploy again. If it happens every time, something else may be using the token first.",
-            )
-            .into(),
-        });
+        return None;
     }
-    None
-}
-
-/// What the event says of a token OpenBao turned down before it ran out.
-fn turned_down(names: &str) -> String {
-    format!("OpenBao turned down the one-time token for {names} before it was due to run out")
-}
-
-/// A token that ran out: by OpenBao's clock when an answer came with its
-/// `Date`, or by this machine's, which may be ahead.
-fn ran_out(names: &str, clocks: Clocks) -> Failure {
-    match clocks.openbao {
-        Some(_) => Failure::new(
-            PHASE,
-            format!(
-                "the one-time OpenBao token for {names} ran out before it could be used, by OpenBao's own clock, so the deploy waited too long to start{}",
-                clocks.note()
-            ),
-        )
-        .with_next_step("Deploy again to get fresh ones. If it happens every time, the machine is busy for longer than the panel's token lasts."),
-        None => Failure::new(
-            PHASE,
-            format!(
-                "the one-time OpenBao token for {names} ran out before it could be used: the deploy waited too long to start, or this machine's clock is ahead"
-            ),
-        )
-        .with_next_step(format!(
-            "Deploy again to get fresh ones. If it happens every time, this machine's clock may be off: {CHECK_CLOCK}."
-        )),
-    }
+    // Used, run out or revoked look the same. `expires_at` and the time of
+    // the answer are clues, never proof: a token can be used before its
+    // expiry and turned down after it.
+    let by = match clocks.openbao {
+        Some(_) => "OpenBao's clock",
+        None => "this machine's clock",
+    };
+    let left = wrap.expires_at.map(|t| t.saturating_sub(clocks.now()));
+    let clue = match left {
+        None => String::new(),
+        Some(left) if left > CLOCK_MARGIN_SECS => {
+            format!(". By {by} it still had {left} seconds to go")
+        }
+        Some(left) if left < -CLOCK_MARGIN_SECS => format!(
+            ", or it ran out {} seconds before this answer by {by}",
+            left.unsigned_abs()
+        ),
+        Some(_) => format!(", or it ran out about then by {by}"),
+    };
+    let clock = if clocks.openbao.is_none() {
+        format!(" If nothing did, this machine's clock may be off: {CHECK_CLOCK}.")
+    } else {
+        String::new()
+    };
+    let message = format!(
+        "OpenBao at {host} says the one-time token for {names} is invalid or unavailable: it may already have been used{clue}{}",
+        clocks.note()
+    );
+    // Panels that know `secret_token_used` read it as a token used before
+    // it ran out, so it is kept for that clue alone.
+    let kind = match left {
+        Some(left) if left > CLOCK_MARGIN_SECS => EventKind::SecretTokenUsed,
+        _ => EventKind::SecretTokenInvalid,
+    };
+    Some(Unresolved {
+        event: Some(Box::new(TokenEvent::new(kind, wrap, message.clone()))),
+        failure: Failure::new(PHASE, message).with_next_step(format!("{AUDIT}{clock}")),
+    })
 }
 
 /// A token that looks run out by this machine's clock, which OpenBao
@@ -815,6 +779,7 @@ mod tests {
     const WEB: &str = "secret/data/apps/web";
     const USED: EventKind = EventKind::SecretTokenUsed;
     const MISMATCH: EventKind = EventKind::SecretTokenMismatch;
+    const INVALID: EventKind = EventKind::SecretTokenInvalid;
     const NOT_VALID_400: &[u8] = br#"{"errors":["wrapping token is not valid or does not exist"]}"#;
 
     /// The event a refusal raises, as its kind and settings.
@@ -974,52 +939,50 @@ mod tests {
     }
 
     #[test]
-    fn a_used_token_is_told_apart_from_one_that_ran_out() {
-        let body = br#"{"errors":["wrapping token is not valid or does not exist"]}"#;
-        {
-            let status = 400;
-            // Turned down well before its expiry: it may have been used, or
-            // this machine's clock is behind, with no `Date` to tell.
-            let used = read_now(&wrap(&[("A", "a"), ("B", "b")]), status, body).unwrap_err();
-            assert_eq!(flagged(&used), Some((USED, vec!["A", "B"])));
-            assert_eq!(used.failure.phase, "env");
+    fn an_invalid_token_is_named_as_such_with_its_expiry_as_a_clue() {
+        let refused = |expires_at: Option<i64>| {
+            let mut w = wrap(&[("A", "a"), ("B", "b")]);
+            w.expires_at = expires_at;
+            read_now(&w, 400, NOT_VALID_400).unwrap_err()
+        };
+        let said = "OpenBao at bao.example.com says the one-time token for A, B is invalid or unavailable: it may already have been used";
+        for (expires_at, clue) in [
+            (
+                Some(NOW + 300),
+                ". By this machine's clock it still had 300 seconds to go",
+            ),
+            (
+                Some(NOW - 60),
+                ", or it ran out 60 seconds before this answer by this machine's clock",
+            ),
+            (
+                Some(NOW + 5),
+                ", or it ran out about then by this machine's clock",
+            ),
+            (None, ""),
+        ] {
+            // Used, run out or revoked look the same, so each is worth
+            // looking into, with the expiry as a clue only. Panels that know
+            // `secret_token_used` read it as used before it ran out, so it
+            // is raised for that clue alone.
+            let invalid = refused(expires_at);
+            let kind = if expires_at == Some(NOW + 300) {
+                USED
+            } else {
+                INVALID
+            };
+            assert_eq!(flagged(&invalid), Some((kind, vec!["A", "B"])));
+            assert_eq!(invalid.failure.phase, "env");
+            assert_eq!(invalid.failure.message, format!("{said}{clue}"));
             assert_eq!(
-                used.failure.message,
-                "OpenBao at bao.example.com turned down the one-time token for A, B while it still had time left by this machine's clock: it may already have been used, OpenBao turned it down for another reason, or this machine's clock is behind"
+                invalid.failure.next_step.as_deref(),
+                Some(
+                    format!(
+                        "{AUDIT} If nothing did, this machine's clock may be off: {CHECK_CLOCK}."
+                    )
+                    .as_str()
+                )
             );
-            assert_eq!(
-                used.failure.next_step.as_deref(),
-                Some("Ask an OpenBao operator to look for this token's wrap and any unwrap of it in OpenBao's audit log, then deploy again for fresh tokens. If nothing used it, this machine's clock may be behind: check it with `timedatectl status`, which should say \"System clock synchronized: yes\".")
-            );
-
-            // Turned down after it: it ran out, and that is no event.
-            let mut late = wrap(&[("A", "a")]);
-            late.expires_at = Some(NOW - 1);
-            let gone = read_now(&late, status, body).unwrap_err();
-            assert!(gone.event.is_none());
-            assert_eq!(
-                gone.failure.message,
-                "the one-time OpenBao token for A ran out before it could be used: the deploy waited too long to start, or this machine's clock is ahead"
-            );
-            assert!(gone
-                .failure
-                .next_step
-                .as_deref()
-                .is_some_and(|s| s.starts_with("Deploy again")));
-
-            // Too close to call with clocks apart, or no expiry sent.
-            let mut close = wrap(&[("A", "a")]);
-            close.expires_at = Some(NOW + 5);
-            let mut unknown = wrap(&[("A", "a")]);
-            unknown.expires_at = None;
-            for wrap in [close, unknown] {
-                let either = read_now(&wrap, status, body).unwrap_err();
-                assert!(either.event.is_none());
-                assert_eq!(
-                    either.failure.message,
-                    "OpenBao at bao.example.com no longer has the one-time token for A: it was used already or it ran out"
-                );
-            }
         }
     }
 
@@ -1212,16 +1175,12 @@ mod tests {
         let late_look = |status, body: &[u8], clocks| {
             looked_up("bao.example.com", &r.wraps[1], true, status, body, clocks)
         };
-        let gone = late_look(400, NOT_VALID_400, by_machine(NOW + 30)).unwrap_err();
-        assert!(gone.event.is_none());
+        let gone = late_look(400, NOT_VALID_400, by_machine(NOW + 31)).unwrap_err();
+        assert_eq!(flagged(&gone), Some((INVALID, vec!["B"])));
         assert_eq!(gone.failure.phase, "env");
         assert_eq!(
             gone.failure.message,
-            "the one-time OpenBao token for B ran out before it could be used: the deploy waited too long to start, or this machine's clock is ahead"
-        );
-        assert_eq!(
-            gone.failure.next_step.as_deref(),
-            Some("Deploy again to get fresh ones. If it happens every time, this machine's clock may be off: check it with `timedatectl status`, which should say \"System clock synchronized: yes\".")
+            "OpenBao at bao.example.com says the one-time token for B is invalid or unavailable: it may already have been used, or it ran out 31 seconds before this answer by this machine's clock"
         );
 
         // OpenBao still has it: on to the unwrap.
@@ -1256,55 +1215,42 @@ mod tests {
     }
 
     #[test]
-    fn openbao_s_date_decides_and_a_clock_that_is_off_is_named() {
-        let body = br#"{"errors":["wrapping token is not valid or does not exist"]}"#;
+    fn openbao_s_date_is_the_clue_and_a_clock_that_is_off_is_named() {
         let w = wrap(&[("A", "a")]); // runs out at NOW + 300
         let clocks = |machine: i64, openbao: i64| Clocks {
             machine,
             openbao: Some(openbao),
         };
+        let invalid = |clocks| read("bao.example.com", 2, &w, 400, NOT_VALID_400, clocks);
+        let said = "OpenBao at bao.example.com says the one-time token for A is invalid or unavailable: it may already have been used";
 
         // This machine's clock is 400 seconds behind: by it the token had
-        // 300 seconds left, but by OpenBao's it ran out. No event.
-        let slow = read("bao.example.com", 2, &w, 400, body, clocks(NOW, NOW + 400)).unwrap_err();
-        assert!(slow.event.is_none(), "{}", slow.failure.message);
+        // 300 seconds left, but by OpenBao's it ran out.
+        let slow = invalid(clocks(NOW, NOW + 400)).unwrap_err();
+        assert_eq!(flagged(&slow), Some((INVALID, vec!["A"])));
         assert_eq!(
             slow.failure.message,
-            "the one-time OpenBao token for A ran out before it could be used, by OpenBao's own clock, so the deploy waited too long to start. This machine's clock is 400 seconds behind OpenBao's: check it with `timedatectl status`, which should say \"System clock synchronized: yes\""
+            format!("{said}, or it ran out 100 seconds before this answer by OpenBao's clock. This machine's clock is 400 seconds behind OpenBao's: {CHECK_CLOCK}")
         );
+        // OpenBao's Date settled the time, so the clock isn't a cause.
+        assert_eq!(slow.failure.next_step.as_deref(), Some(AUDIT));
 
         // This machine's clock is 250 seconds ahead: by OpenBao's the
-        // token had time left, so it may have been used.
-        let fast = read("bao.example.com", 2, &w, 400, body, clocks(NOW + 250, NOW)).unwrap_err();
-        assert_eq!(flagged(&fast), Some((USED, vec!["A"])));
+        // token had time left.
+        let fast = invalid(clocks(NOW + 250, NOW)).unwrap_err();
         assert_eq!(
             fast.failure.message,
-            "OpenBao at bao.example.com turned down the one-time token for A while it still had time left: it may already have been used, or OpenBao turned it down for another reason, such as a revoked token. This machine's clock is 250 seconds ahead of OpenBao's: check it with `timedatectl status`, which should say \"System clock synchronized: yes\""
+            format!("{said}. By OpenBao's clock it still had 300 seconds to go. This machine's clock is 250 seconds ahead of OpenBao's: {CHECK_CLOCK}")
         );
-        assert_eq!(fast.failure.next_step.as_deref(), Some(AUDIT));
 
         // Clocks within the margin aren't mentioned.
-        let close = read("bao.example.com", 2, &w, 400, body, clocks(NOW + 20, NOW)).unwrap_err();
+        let close = invalid(clocks(NOW + 20, NOW)).unwrap_err();
         assert_eq!(
             close.failure.message,
-            "OpenBao at bao.example.com turned down the one-time token for A while it still had time left: it may already have been used, or OpenBao turned it down for another reason, such as a revoked token"
-        );
-        let gone = read(
-            "bao.example.com",
-            2,
-            &w,
-            400,
-            body,
-            clocks(NOW + 330, NOW + 310),
-        )
-        .unwrap_err();
-        assert!(gone.event.is_none());
-        assert_eq!(
-            gone.failure.message,
-            "the one-time OpenBao token for A ran out before it could be used, by OpenBao's own clock, so the deploy waited too long to start"
+            format!("{said}. By OpenBao's clock it still had 300 seconds to go")
         );
 
-        // Any other refusal names the clocks too, and is still no event.
+        // Any other refusal names the clocks too, and is no event.
         let other = read(
             "bao.example.com",
             2,
@@ -1317,9 +1263,9 @@ mod tests {
         assert!(other.event.is_none());
         assert_eq!(
             other.failure.message,
-            "OpenBao at bao.example.com answered HTTP 403 for A: permission denied. This machine's clock is 90 seconds behind OpenBao's: check it with `timedatectl status`, which should say \"System clock synchronized: yes\""
+            format!("OpenBao at bao.example.com answered HTTP 403 for A: permission denied. This machine's clock is 90 seconds behind OpenBao's: {CHECK_CLOCK}")
         );
-        for said in [&slow, &fast, &close, &gone, &other] {
+        for said in [&slow, &fast, &close, &other] {
             assert!(!said.failure.message.contains('\u{2014}'));
         }
     }
@@ -1476,13 +1422,13 @@ mod tests {
     fn a_lookup_that_fails_stops_the_deploy() {
         let w = at_path(wrap(&[("A", "a")]), "secret/data/apps/web");
 
-        // Gone before it could be unwrapped: told apart as an unwrap is.
-        let used = look_up(&w, 400, NOT_VALID_400).unwrap_err();
-        assert_eq!(flagged(&used), Some((USED, vec!["A"])));
-        assert!(used
+        // Not taken: named as an unwrap's refusal is.
+        let invalid = look_up(&w, 400, NOT_VALID_400).unwrap_err();
+        assert_eq!(flagged(&invalid), Some((USED, vec!["A"])));
+        assert!(invalid
             .failure
             .message
-            .contains("it may already have been used"));
+            .contains("is invalid or unavailable: it may already have been used"));
 
         // A 403 or 404 may be OpenBao's or something in front of it, so it
         // is named as it is.
@@ -1759,42 +1705,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_400_is_used_before_the_expiry_and_ran_out_after_it() {
-        let refused = br#"{"errors":["wrapping token is not valid or does not exist"]}"#.to_vec();
-        let server = bao(vec![(400, String::new(), refused.clone())]).await;
-        let r = refs(&server.address, vec![wrap(&[("A", "a")])]);
-        let used = resolve_with(server.trust.clone(), &r, || NOW)
-            .await
-            .unwrap_err();
-        assert_eq!(flagged(&used), Some((USED, vec!["A"])));
-        assert!(used
-            .failure
-            .message
-            .contains("it may already have been used"));
-
-        // Past the expiry before the deploy even started: OpenBao is asked
-        // with a lookup, which doesn't use it up, and nothing is unwrapped.
-        let server = bao(vec![(400, String::new(), refused)]).await;
-        let mut late = wrap(&[("A", "a")]);
-        late.expires_at = Some(NOW - 60);
-        let r = refs(&server.address, vec![late]);
-        let gone = resolve_with(server.trust.clone(), &r, || NOW)
-            .await
-            .unwrap_err();
-        assert!(gone.event.is_none());
-        assert_eq!(gone.failure.phase, "env");
-        assert!(gone
-            .failure
-            .message
-            .contains("this machine's clock is ahead"));
-        assert!(gone
-            .failure
-            .next_step
-            .as_deref()
-            .is_some_and(|s| s.starts_with("Deploy again")));
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].starts_with("POST /v1/sys/wrapping/lookup "));
+    async fn a_token_openbao_does_not_take_is_never_unwrapped() {
+        // Before its expiry and after it alike: the lookup says so, and
+        // nothing is unwrapped.
+        for (expires_at, clue) in [
+            (
+                NOW + 300,
+                ". By this machine's clock it still had 300 seconds to go",
+            ),
+            (NOW - 60, ", or it ran out 60 seconds before this answer"),
+        ] {
+            let server = bao(vec![(400, String::new(), NOT_VALID_400.to_vec())]).await;
+            let mut w = wrap(&[("A", "a")]);
+            w.expires_at = Some(expires_at);
+            let r = refs(&server.address, vec![w]);
+            let invalid = resolve_with(server.trust.clone(), &r, || NOW)
+                .await
+                .unwrap_err();
+            let kind = if expires_at > NOW { USED } else { INVALID };
+            assert_eq!(flagged(&invalid), Some((kind, vec!["A"])));
+            assert!(
+                invalid.failure.message.contains(&format!(
+                    "is invalid or unavailable: it may already have been used{clue}"
+                )),
+                "{}",
+                invalid.failure.message
+            );
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("POST /v1/sys/wrapping/lookup "));
+        }
     }
 
     #[tokio::test]
@@ -1831,23 +1771,26 @@ mod tests {
         assert!(
             used.failure
                 .message
-                .ends_with("such as a revoked token. This machine's clock is 400 seconds ahead of OpenBao's: check it with `timedatectl status`, which should say \"System clock synchronized: yes\""),
+                .ends_with(&format!("it may already have been used. By OpenBao's clock it still had 300 seconds to go. This machine's clock is 400 seconds ahead of OpenBao's: {CHECK_CLOCK}")),
             "{}",
             used.failure.message
         );
         assert_eq!(server.requests().len(), 1);
 
-        // By OpenBao's Date it really ran out: no event, and the clock is
-        // still named.
+        // By OpenBao's Date it ran out about then, and the clock is still
+        // named.
         let server = bao(vec![(400, date_header(NOW + 330), not_valid)]).await;
         let gone = ask(&server.address, server.trust.clone())
             .await
             .unwrap_err();
-        assert!(gone.event.is_none());
         assert!(
-            gone.failure.message.starts_with(
-                "the one-time OpenBao token for A ran out before it could be used, by OpenBao's own clock"
-            ) && gone.failure.message.contains("70 seconds ahead of OpenBao's"),
+            gone.failure
+                .message
+                .contains("or it ran out about then by OpenBao's clock")
+                && gone
+                    .failure
+                    .message
+                    .contains("70 seconds ahead of OpenBao's"),
             "{}",
             gone.failure.message
         );
@@ -1882,11 +1825,10 @@ mod tests {
         let gone = resolve_with(server.trust.clone(), &r, || NOW)
             .await
             .unwrap_err();
-        assert!(gone.event.is_none(), "{}", gone.failure.message);
         assert!(
             gone.failure
                 .message
-                .contains("by OpenBao's own clock, so the deploy waited too long to start. This machine's clock is 400 seconds behind OpenBao's"),
+                .contains("or it ran out 100 seconds before this answer by OpenBao's clock. This machine's clock is 400 seconds behind OpenBao's"),
             "{}",
             gone.failure.message
         );
@@ -1898,18 +1840,17 @@ mod tests {
         let used = resolve_with(server.trust.clone(), &r, || NOW)
             .await
             .unwrap_err();
-        assert_eq!(flagged(&used), Some((USED, vec!["A"])));
         assert!(used
             .failure
             .message
-            .ends_with("or this machine's clock is behind"));
+            .ends_with("By this machine's clock it still had 300 seconds to go"));
     }
 
     #[tokio::test]
     async fn the_clock_is_read_again_for_each_answer() {
         // Both tokens run out at NOW + 300. The first answers come quickly;
-        // by the time the last does, the clock has passed that, so its
-        // refusal means it ran out, not that it may have been used.
+        // by the time the last does, the clock has passed that, and the
+        // clue says so.
         let server = bao(vec![
             (200, String::new(), lookup_answer(WEB)),
             (200, String::new(), lookup_answer(WEB)),
@@ -1943,14 +1884,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            gone.event.is_none(),
-            "labelled used: {}",
+            gone.failure.message.ends_with(
+                "the one-time token for B is invalid or unavailable: it may already have been used, or it ran out 100 seconds before this answer by this machine's clock"
+            ),
+            "{}",
             gone.failure.message
         );
-        assert!(gone
-            .failure
-            .message
-            .contains("the one-time OpenBao token for B ran out"));
         assert!(
             times.lock().unwrap().is_empty(),
             "the clock was read once per answer"
