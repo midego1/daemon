@@ -456,6 +456,7 @@ dependencies = [
  "daemon-http",
  "daemon-inventory",
  "daemon-jobs",
+ "daemon-network",
  "daemon-protocol",
  "daemon-state",
  "hex",
