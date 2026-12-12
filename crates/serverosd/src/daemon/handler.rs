@@ -1007,7 +1007,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 use daemon_deploy::secrets;
                 ctx.progress.phase("env", Some(2)).await;
                 // Read again for each answer: a few slow calls can
-                // outlast a token, and that isn't someone else using it.
+                // outlast a token, and that isn't a sign it was used.
                 let now = || time::OffsetDateTime::now_utc().unix_timestamp();
                 // Checked before actions.log names anything from it.
                 if let Err(failure) = secrets::check(&refs, &spec.env) {
@@ -2516,7 +2516,7 @@ mod secret_tests {
             "web",
             "bao.example.com:8200",
             &used,
-            Some("Look in OpenBao's audit log for who unwrapped it."),
+            Some("Ask an OpenBao operator to look in OpenBao's audit log."),
             scrub,
         );
         assert_eq!(event.kind, daemon_protocol::EventKind::SecretTokenUsed);
@@ -2532,7 +2532,7 @@ mod secret_tests {
         )));
         assert_eq!(
             event.suggested_action.as_deref(),
-            Some("Look in OpenBao's audit log for who unwrapped it.")
+            Some("Ask an OpenBao operator to look in OpenBao's audit log.")
         );
         assert_eq!(
             serde_json::to_value(&event).unwrap()["kind"],

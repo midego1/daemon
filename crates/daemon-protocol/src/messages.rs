@@ -748,8 +748,9 @@ pub enum EventKind {
     DaemonRestarted,
     ClockSkew,
     PreExisting,
-    /// A deploy's one-time OpenBao token was turned down before it ran
-    /// out: someone else unwrapped it first.
+    /// OpenBao turned down a deploy's one-time token while it still had
+    /// more than 30 seconds left by the clock clue: it may already have
+    /// been used, which OpenBao's answer can't prove.
     SecretTokenUsed,
     /// A deploy's one-time OpenBao token wasn't made by reading the path
     /// the panel named (`data.path`): it was made for another path
@@ -1883,7 +1884,7 @@ pub struct SecretWrap {
     pub token: WrapToken,
     /// When the token runs out, in Unix seconds: OpenBao's `creation_time`
     /// plus `ttl` from the `wrap_info` it answered the panel with. A token
-    /// OpenBao turns down before then was used by someone else, which is
+    /// OpenBao turns down before then may already have been used, which is
     /// worth an event of its own; after it, it only ran out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
