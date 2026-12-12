@@ -2419,8 +2419,8 @@ mod secret_tests {
             "secrets": {
                 "address": "https://bao.example.com:8200",
                 "wraps": [
-                    {"token": "hvs.wrap-one", "expires_at": 1800000300, "env": {"DB_PASSWORD": "password"}},
-                    {"token": "hvs.wrap-two", "env": {"API_KEY": "key", "MODE": "mode"}},
+                    {"token": "test-token-wrap-one", "expires_at": 1800000300, "env": {"DB_PASSWORD": "password"}},
+                    {"token": "test-token-wrap-two", "env": {"API_KEY": "key", "MODE": "mode"}},
                 ],
             },
         }))
@@ -2456,8 +2456,8 @@ mod secret_tests {
 
         let record = state.job(id).unwrap().unwrap();
         let never = [
-            "hvs.wrap-one",
-            "hvs.wrap-two",
+            "test-token-wrap-one",
+            "test-token-wrap-two",
             "ghs_repo_token_1",
             "fetched-db-pass",
             "sk-fetched-key",
@@ -2526,16 +2526,16 @@ mod secret_tests {
             "secrets": {
                 "address": "https://bao.example.com:8200",
                 "wraps": [
-                    {"token": "hvs.wrap-one", "env": {"DB_PASSWORD": "password"}},
-                    {"token": "hvs.wrap-two", "env": {"API_KEY": "key"}},
+                    {"token": "test-token-wrap-one", "env": {"DB_PASSWORD": "password"}},
+                    {"token": "test-token-wrap-two", "env": {"API_KEY": "key"}},
                 ],
             },
         }))
         .unwrap();
         // Scrubbed from the job state.db keeps, and from its log.
         for list in [deploy_secrets(&spec), super::deploy_log_secrets(&spec)] {
-            assert!(list.iter().any(|s| s == "hvs.wrap-one"), "{list:?}");
-            assert!(list.iter().any(|s| s == "hvs.wrap-two"), "{list:?}");
+            assert!(list.iter().any(|s| s == "test-token-wrap-one"), "{list:?}");
+            assert!(list.iter().any(|s| s == "test-token-wrap-two"), "{list:?}");
         }
 
         let fetched = super::fetched_secrets(&std::collections::BTreeMap::from([

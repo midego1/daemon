@@ -2396,7 +2396,7 @@ mod tests {
             "secrets": {
                 "address": "https://bao.example.com:8200",
                 "namespace": "team-a",
-                "wraps": [{"token": "hvs.wrap-one", "expires_at": 1796547900, "env": {"DB_PASSWORD": "password"}}],
+                "wraps": [{"token": "test-token-wrap-one", "expires_at": 1796547900, "env": {"DB_PASSWORD": "password"}}],
             },
         });
         let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
@@ -2406,15 +2406,18 @@ mod tests {
         assert_eq!(secrets.address, "https://bao.example.com:8200");
         assert_eq!(secrets.namespace.as_deref(), Some("team-a"));
         assert_eq!(secrets.kv, 2, "version 2 unless the panel says otherwise");
-        assert_eq!(secrets.wraps[0].token, WrapToken("hvs.wrap-one".into()));
+        assert_eq!(
+            secrets.wraps[0].token,
+            WrapToken("test-token-wrap-one".into())
+        );
         assert_eq!(secrets.wraps[0].expires_at, Some(1796547900));
         assert_eq!(secrets.wraps[0].env["DB_PASSWORD"], "password");
         assert_eq!(secrets.wraps[0].path, None, "no path from older panels");
-        assert!(!format!("{spec:?}").contains("hvs.wrap-one"));
+        assert!(!format!("{spec:?}").contains("test-token-wrap-one"));
 
         // A wrap can name the path it was made for, and is sent back with it.
         let with_path: SecretWrap = serde_json::from_value(serde_json::json!({
-            "token": "hvs.wrap-two",
+            "token": "test-token-wrap-two",
             "path": "secret/data/apps/web",
             "env": {"API_KEY": "stripe_key"},
         }))
