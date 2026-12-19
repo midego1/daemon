@@ -981,13 +981,15 @@ pub enum Job {
     ///   `gzip -t`) and `message`. It shows the files are whole, not that
     ///   they restore. One that doesn't pass doesn't fail the job.
     /// - `snapshots_on_machine`: the service's snapshot ids still on the
-    ///   machine after pruning, oldest first: ones still being uploaded
-    ///   included, failed uploads left out.
+    ///   machine after pruning, oldest first: ones still being checked or
+    ///   uploaded included, failed uploads left out.
     /// - `kept_last_good`: the id of the last good backup, when it was kept
-    ///   beyond the number. That's the newest that passed its check, or,
-    ///   until one has, the newest from before checks; never a pre-restore
-    ///   or pre-deploy snapshot. It's never pruned, so at most one more
-    ///   than the number is kept.
+    ///   beyond the number. That's the newest that passed its check; until
+    ///   one has, the newest from before checks; failing that, the newest
+    ///   that couldn't be checked. Never one that failed its check, and
+    ///   never a pre-restore or pre-deploy snapshot. It isn't pruned while
+    ///   it's the last good one, so at most one more than the number is
+    ///   kept.
     Backup {
         service: String,
         reason: String,

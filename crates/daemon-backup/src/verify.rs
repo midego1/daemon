@@ -145,9 +145,11 @@ async fn gzip_test(
 }
 
 /// Whether the dump's last line starts with `marker`, leaving aside blank
-/// lines, bare `--`, and the `\unrestrict` newer PostgreSQL releases may
-/// end a plain dump with. Only the end counts: the same words with more
-/// dump after them are data, not the tool saying it finished.
+/// lines and bare `--`. A trailing `\unrestrict` line is left aside too: a
+/// newer pg_dump ends each database's part with one, though pg_dumpall's
+/// own completion line comes after them, so it's only a precaution. Only
+/// the end counts: the same words with more dump after them are data, not
+/// the tool saying it finished.
 fn ends_with_line(path: &Path, marker: &str) -> std::io::Result<Finding> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -435,7 +437,7 @@ mod tests {
 
         for end in [
             "-- Dump completed on 2026-12-05 10:00:00\n",
-            // mariadb-dump, and mysqldump with --skip-dump-date.
+            // Either tool with --skip-dump-date.
             "-- Dump completed\n",
         ] {
             std::fs::write(&file, format!("INSERT INTO t VALUES (1);\n{end}")).unwrap();

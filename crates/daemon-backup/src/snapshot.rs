@@ -173,7 +173,9 @@ impl Uploading {
         progress.line(format!("check: {}", verified.message)).await;
         manifest.checked = Some(verified.outcome);
         manifest.took_ms = Some(self.started.elapsed().as_millis() as u64);
-        // Left as not_checked if this fails: never read as passed.
+        // If this fails, the file keeps not_checked, never passed. A backup
+        // being sent has its manifest written again, outcome included,
+        // before the upload, or the upload fails.
         if let Err(e) = write_manifest(&dir, manifest) {
             progress
                 .line(format!("could not record the check of {}: {e}", self.id))
@@ -2966,7 +2968,22 @@ mod tests {
         let (_tx, mut cancel) = watch::channel(false);
         let progress = progress();
 
-        let (good, _, _) = checked_backup(&snapshotter, &service, &strategy, false).await;
+        // A backup from before checks: no `checked`, like the pre-restore
+        // snapshot about to be taken.
+        let good = snapshotter
+            .take(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(checked_on_disk(&snapshotter, &good), None);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         let (safety, _) = snapshotter
             .restore(
                 &service,
@@ -2978,10 +2995,11 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(checked_on_disk(&snapshotter, &safety), None);
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
-        // The pre-restore snapshot is newer, but it may hold the broken data
-        // the restore was meant to fix: the backup that passed stays.
+        // The pre-restore snapshot is newer and as unchecked, but it may hold
+        // the broken data the restore was meant to fix: the backup stays.
         let (bad1, _, _) = checked_backup(&snapshotter, &service, &strategy, true).await;
         let (bad2, _, finished) = checked_backup(&snapshotter, &service, &strategy, true).await;
         assert_eq!(finished.kept_last_good.as_deref(), Some(good.as_str()));

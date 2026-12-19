@@ -12,11 +12,12 @@ pub fn to_prune(manifests: &[Manifest], keep: usize) -> Vec<Manifest> {
 }
 
 /// The backup that stands as the last good one, of `manifests` oldest
-/// first: the newest that passed its check, or, until one has, the newest
-/// from before checks (no `checked` at all). Never one that failed, wasn't
-/// checked, or had its check cut off, and never a snapshot taken before a
-/// restore or a deploy: those weren't checked, and a pre-restore one may
-/// hold the broken data the restore was meant to fix.
+/// first: the newest that passed its check; until one has, the newest from
+/// before checks (no `checked` at all); failing that, the newest that
+/// couldn't be checked, as a check that ran out of time says nothing
+/// against it. Never one that failed its check, and never a snapshot taken
+/// before a restore or a deploy: those weren't checked, and a pre-restore
+/// one may hold the broken data the restore was meant to fix.
 pub fn last_good(manifests: &[Manifest]) -> Option<&Manifest> {
     let backups = || {
         manifests
@@ -27,6 +28,7 @@ pub fn last_good(manifests: &[Manifest]) -> Option<&Manifest> {
     backups()
         .find(|m| m.checked == Some(Outcome::Passed))
         .or_else(|| backups().find(|m| m.checked.is_none()))
+        .or_else(|| backups().find(|m| m.checked == Some(Outcome::NotChecked)))
 }
 
 /// [`to_prune`], but never [`last_good`]: when it's beyond the number, it
@@ -105,17 +107,33 @@ mod tests {
     }
 
     #[test]
-    fn a_check_cut_off_or_not_run_is_never_good() {
+    fn one_not_checked_stands_in_only_when_none_passed_or_came_before_checks() {
+        let not_checked = Some(Outcome::NotChecked);
+        let failed = Some(Outcome::Failed);
         let all = vec![
             manifest("a", 1),
-            checked("b", 2, Some(Outcome::NotChecked)),
-            checked("c", 3, Some(Outcome::Failed)),
+            checked("b", 2, not_checked),
+            checked("c", 3, failed),
         ];
         assert_eq!(last_good(&all).map(|m| m.id.as_str()), Some("a"));
-        assert_eq!(last_good(&all[1..]), None);
-        let (pruned, kept) = to_prune_keeping_good(&all[1..], 1);
-        assert_eq!(ids(&pruned), vec!["b"]);
-        assert_eq!(kept, None);
+        let older = vec![checked("old", 0, None), checked("b", 2, not_checked)];
+        assert_eq!(last_good(&older).map(|m| m.id.as_str()), Some("old"));
+
+        // A new service whose checks ran out of time twice, then failed
+        // twice: the newest not checked stays, and never more than one
+        // extra.
+        let all = vec![
+            checked("n1", 1, not_checked),
+            checked("n2", 2, not_checked),
+            checked("f1", 3, failed),
+            checked("f2", 4, failed),
+        ];
+        let (pruned, kept) = to_prune_keeping_good(&all, 2);
+        assert_eq!(ids(&pruned), vec!["n1"]);
+        assert_eq!(kept.as_deref(), Some("n2"));
+
+        // Only failed ones: none stands in.
+        assert_eq!(last_good(&all[2..]), None);
     }
 
     #[test]
