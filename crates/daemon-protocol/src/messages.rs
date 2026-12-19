@@ -967,10 +967,39 @@ pub enum Job {
         #[serde(default)]
         keep: Option<usize>,
     },
+    /// Back a service up on the machine. The result is the backup's
+    /// manifest.
+    ///
+    /// Daemons that check their backups also give, all optional:
+    ///
+    /// - in the manifest, `checked` (`passed`, `failed` or `not_checked`)
+    ///   and `took_ms` (the dump and its check). `checked` is written as
+    ///   `not_checked` before the check starts, so one cut off never reads
+    ///   as passed. Manifests from before checks have neither.
+    /// - `verify`: the check of the machine's copy, made before older
+    ///   backups are pruned, with `outcome` (as `checked`), `method` (like
+    ///   `gzip -t`) and `message`. It shows the files are whole, not that
+    ///   they restore. One that doesn't pass doesn't fail the job.
+    /// - `snapshots_on_machine`: the service's snapshot ids still on the
+    ///   machine after pruning, oldest first: ones still being uploaded
+    ///   included, failed uploads left out.
+    /// - `kept_last_good`: the id of the last good backup, when it was kept
+    ///   beyond the number. That's the newest that passed its check, or,
+    ///   until one has, the newest from before checks; never a pre-restore
+    ///   or pre-deploy snapshot. It's never pruned, so at most one more
+    ///   than the number is kept.
     Backup {
         service: String,
         reason: String,
     },
+    /// Back a service up and send it to `destination`, under
+    /// `<prefix>/<service>/<snapshot>/`. The result has `snapshot`,
+    /// `strategy`, `bytes`, `files` and `location`.
+    ///
+    /// Daemons that check their backups also give `verify`,
+    /// `snapshots_on_machine` and `kept_last_good`, as on `Backup`, and
+    /// `duration_ms`: the whole job, upload included. The backup is checked
+    /// before it's sent, and sent whatever the check found.
     BackupTo {
         service: String,
         reason: String,
@@ -991,6 +1020,9 @@ pub enum Job {
         #[serde(default)]
         public_keys: Option<Vec<String>>,
     },
+    /// Put a snapshot back. The result has `restored` and
+    /// `pre_restore_snapshot`; daemons that check their backups also give
+    /// `snapshots_on_machine`, as on `Backup`.
     Restore {
         service: String,
         snapshot: String,

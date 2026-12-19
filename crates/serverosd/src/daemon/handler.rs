@@ -1691,6 +1691,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
+            let deadline = std::time::Instant::now() + ctx.timeout;
             let mut cancel = ctx.cancel.clone();
             let result = super::backup_ops::take_local(
                 &app.snapshotter,
@@ -1698,6 +1699,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 &managed,
                 &strategy,
                 &reason,
+                deadline,
                 &mut cancel,
                 &ctx.progress,
             )
@@ -1707,10 +1709,10 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 result
                     .as_ref()
                     .ok()
-                    .map(|m| format!("{} bytes via {}", m.total_bytes, m.strategy))
+                    .map(|(m, _)| format!("{} bytes via {}", m.total_bytes, m.strategy))
                     .as_deref(),
             );
-            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+            Ok(result?.1)
         }
 
         Job::BackupTo {
@@ -1834,7 +1836,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     .as_deref(),
             );
             let (safety, restored) = result?;
-            Ok(json!({"restored": restored.id, "pre_restore_snapshot": safety}))
+            Ok(json!({
+                "restored": restored.id,
+                "pre_restore_snapshot": safety,
+                "snapshots_on_machine": app.snapshotter.on_machine(&managed.name),
+            }))
         }
 
         Job::PackageUpdates {

@@ -8,8 +8,9 @@ pub mod remote;
 pub mod retention;
 pub mod snapshot;
 pub mod strategy;
+pub mod verify;
 
-pub use snapshot::{write_manifest, Manifest, PreRestore, Snapshotter, Uploading};
+pub use snapshot::{write_manifest, Finished, Manifest, PreRestore, Snapshotter, Uploading};
 pub use strategy::Strategy;
 
 pub const DEFAULT_RETENTION: usize = 7;
@@ -23,6 +24,11 @@ pub const MAX_KEEP: usize = 90;
 /// The reason a deploy's snapshot is taken with. They're kept apart from
 /// backups, so deploying often doesn't push those out.
 pub const PRE_DEPLOY: &str = "pre-deploy";
+
+/// The reason a restore's snapshot of what was there before is taken
+/// with. It may hold the broken data the restore was meant to fix, so it
+/// never stands in for a backup that passed its check.
+pub const PRE_RESTORE: &str = "pre-restore";
 
 /// Pre-deploy snapshots kept per service.
 pub const PRE_DEPLOY_RETENTION: usize = 3;
