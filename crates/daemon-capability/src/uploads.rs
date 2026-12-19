@@ -121,6 +121,8 @@ mod tests {
         ));
         assert!(is_backup_of("", "postgres", "postgres/1-x/manifest.json"));
         assert!(is_backup_of("p", "web app", "p/web-app/1-x/files.tar.gz"));
+        // Two services can share a folder; their manifests tell them apart.
+        assert_eq!(folder("p", "my db"), folder("p", "my-db"));
 
         for key in [
             "acme/web-1/postgres/1700000000-scheduled/../../important.sql",

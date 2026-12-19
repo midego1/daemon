@@ -20,6 +20,13 @@ use tokio::time::Instant;
 use crate::remote::{list_all, S3Store};
 use crate::snapshot::{taken_order, Manifest};
 
+/// The fewest backups a destination can be asked to keep. The destination's
+/// own range, the same as the machine's today but not tied to it.
+pub const MIN_KEEP: usize = 2;
+
+/// The most.
+pub const MAX_KEEP: usize = 90;
+
 /// The longest one request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -139,7 +146,7 @@ async fn remove<S: Store + Sync, L: Ledger + Sync>(
         for key in &own.keys {
             let timeout = go_on(pass)?;
             let entry = ledger.before(key)?;
-            let result = within(timeout, store.delete(key, timeout)).await;
+            let result = within(pass, timeout, store.delete(key, timeout)).await;
             ledger.after(entry, &result);
             // Cut off by the time limit, it says so.
             result.map_err(|why| go_on(pass).err().unwrap_or(format!("{key}: {why}")))?;
@@ -153,8 +160,11 @@ async fn remove<S: Store + Sync, L: Ledger + Sync>(
 /// if anything that decides it can't be listed or read.
 async fn plan<S: Store + Sync>(store: &S, pass: &Pass<'_>) -> Result<Vec<Own>, String> {
     let folder = format!("{}/", folder(pass.prefix, pass.service));
-    let timeout = go_on(pass)?;
-    let listed = within(timeout, store.list(&folder, timeout)).await?;
+    // Each page gets at most a request's time; the whole listing, the time
+    // left before the pass must stop.
+    let page_timeout = go_on(pass)?;
+    let left = pass.stop_by.saturating_duration_since(Instant::now());
+    let listed = within(pass, left, store.list(&folder, page_timeout)).await?;
 
     // Snapshot folders directly in the service's folder, with what's in them.
     let mut folders: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -176,9 +186,13 @@ async fn plan<S: Store + Sync>(store: &S, pass: &Pass<'_>) -> Result<Vec<Own>, S
     for (id, names) in folders.iter().filter(|(_, n)| n.contains("manifest.json")) {
         let dir = format!("{folder}{id}/");
         let timeout = go_on(pass)?;
-        let body = within(timeout, store.get(&format!("{dir}manifest.json"), timeout))
-            .await
-            .map_err(|why| format!("{dir}manifest.json: {why}"))?;
+        let body = within(
+            pass,
+            timeout,
+            store.get(&format!("{dir}manifest.json"), timeout),
+        )
+        .await
+        .map_err(|why| format!("{dir}manifest.json: {why}"))?;
         // A manifest that doesn't read as one, or names another machine,
         // service or snapshot, or none (uploaded before manifests named
         // their machine), isn't this machine's: it's left alone.
@@ -223,10 +237,12 @@ async fn plan<S: Store + Sync>(store: &S, pass: &Pass<'_>) -> Result<Vec<Own>, S
 /// its check (#69) is to stay too: added to `stays` by its id.
 fn beyond_kept(mut own: Vec<Own>, pass: &Pass<'_>) -> Vec<Own> {
     own.sort_by(|a, b| taken_order(&b.manifest).cmp(&taken_order(&a.manifest)));
+    // The caller checks the range; never fewer than the newest two, whatever.
+    let keep = pass.keep.max(MIN_KEEP);
     let mut newer_whole = 0;
     let mut remove = Vec::new();
     for snapshot in own {
-        let stays = newer_whole < pass.keep
+        let stays = newer_whole < keep
             || snapshot.manifest.id == pass.sent
             || pass.also_keep.contains(&snapshot.manifest.id);
         if snapshot.whole {
@@ -244,7 +260,7 @@ fn beyond_kept(mut own: Vec<Own>, pass: &Pass<'_>) -> Vec<Own> {
 /// the job was cancelled, or its time limit is too close.
 fn go_on(pass: &Pass<'_>) -> Result<Duration, String> {
     if *pass.cancel.borrow() {
-        return Err("the job was cancelled; the next backup goes on".into());
+        return Err(cancelled());
     }
     let left = pass.stop_by.saturating_duration_since(Instant::now());
     if left < LAST_REQUEST {
@@ -257,13 +273,33 @@ fn out_of_time() -> String {
     "stopped for the job's time limit; the next backup goes on".into()
 }
 
+fn cancelled() -> String {
+    "the job was cancelled; the next backup goes on".into()
+}
+
+/// `request`, given up after `limit` or as soon as the job is cancelled.
 async fn within<T>(
-    timeout: Duration,
+    pass: &Pass<'_>,
+    limit: Duration,
     request: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
-    tokio::time::timeout(timeout, request)
-        .await
-        .unwrap_or_else(|_| Err(format!("no answer within {}s", timeout.as_secs())))
+    let mut cancel = pass.cancel.clone();
+    let cancelled_now = async move {
+        // A job that can no longer be cancelled never is.
+        if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(limit, request) => match result {
+            Ok(result) => result,
+            // Cut off by the job's time limit, it says so.
+            Err(_) => Err(go_on(pass)
+                .err()
+                .unwrap_or_else(|| format!("no answer within {}s", limit.as_secs()))),
+        },
+        () = cancelled_now => Err(cancelled()),
+    }
 }
 
 /// One pass at a time for each service, and what the service's other
@@ -387,6 +423,36 @@ mod tests {
             self.put(&format!("{folder}/{id}/postgres.sql"), "data");
             self.put(
                 &format!("{folder}/{id}/manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            );
+        }
+
+        /// A manifest of this machine's, written into the folder `dir` with
+        /// a file for each name it lists, whatever its id says.
+        fn put_manifest(&self, dir: &str, id: &str, created_at: i64, files: &[&str]) {
+            let manifest = Manifest {
+                service: "postgres".into(),
+                id: id.into(),
+                created_at,
+                reason: "scheduled".into(),
+                strategy: "pg_dumpall".into(),
+                files: files
+                    .iter()
+                    .map(|name| ManifestFile {
+                        name: name.to_string(),
+                        bytes: 4,
+                        sha256: "00".into(),
+                    })
+                    .collect(),
+                total_bytes: 4,
+                uploaded_to: None,
+                machine: Some("m1".into()),
+            };
+            for name in files {
+                self.put(&format!("{FOLDER}/{dir}/{name}"), "data");
+            }
+            self.put(
+                &format!("{FOLDER}/{dir}/manifest.json"),
                 serde_json::to_vec(&manifest).unwrap(),
             );
         }
@@ -561,7 +627,8 @@ mod tests {
             serde_json::from_slice(&s3.get(key, REQUEST_TIMEOUT).await.unwrap()).unwrap();
         pre_deploy.reason = crate::PRE_DEPLOY.into();
         s3.put(key, serde_json::to_vec(&pre_deploy).unwrap());
-        // A service whose name gives the same folder.
+        // Another service's, in this folder: as one whose name gives the
+        // same folder (`my db` and `my-db`) puts it, naming itself.
         s3.backup(FOLDER, Some("m1"), "postgres ", "40-scheduled");
         s3.backup("acme/web-1/mysql", Some("m1"), "postgres", "50-scheduled");
         s3.backup(
@@ -579,7 +646,15 @@ mod tests {
         // Still being uploaded: no manifest yet.
         s3.put("acme/web-1/postgres/80-scheduled/postgres.sql", "data");
         s3.put("acme/web-1/postgres/notes.txt", "mine");
-        s3.put("acme/web-1/postgres/old-dumps/postgres.sql", "mine");
+        // A folder not named like a snapshot, though its manifest is ours.
+        s3.put_manifest("old-dumps", "old-dumps", 5, &["postgres.sql"]);
+        // Manifests of ours naming a file outside their folder, or the
+        // manifest itself as one of their files.
+        s3.put_manifest("62-scheduled", "62-scheduled", 62, &["sub/postgres.sql"]);
+        s3.put_manifest("64-scheduled", "64-scheduled", 64, &["manifest.json"]);
+        // A folder holding a copy of a newer manifest: it isn't the backup
+        // its manifest names, so it neither counts nor pushes out 200.
+        s3.put_manifest("150-scheduled", "950-scheduled", 950, &["postgres.sql"]);
         // In one of ours, but not in its manifest.
         s3.put("acme/web-1/postgres/100-scheduled/extra.bin", "mine");
         let before = s3.keys();
@@ -721,7 +796,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_time_limit_stops_it_between_requests_and_the_next_pass_finishes() {
         let mut s3 = bucket(&[
             "100-scheduled",
@@ -747,6 +822,30 @@ mod tests {
         assert_eq!(pruned.removed, ["200-scheduled"]);
         assert_eq!(pruned.failed, None);
         assert_eq!(s3.keys().len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_the_job_cuts_off_a_removal_already_waiting() {
+        let mut s3 = bucket(&["100-scheduled", "200-scheduled", "300-scheduled"]);
+        s3.delete_takes = Duration::from_secs(30);
+        let (cancel, on_cancel) = tokio::sync::watch::channel(false);
+        let mut pass = pass("300-scheduled", 2);
+        pass.cancel = on_cancel;
+        let started = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = cancel.send(true);
+        });
+
+        let pruned = prune(&s3, &Lines::default(), &pass).await;
+
+        assert_eq!(pruned.failed, Some(cancelled()));
+        assert!(pruned.removed.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            s3.deletes(),
+            ["acme/web-1/postgres/100-scheduled/postgres.sql"]
+        );
     }
 
     #[tokio::test]

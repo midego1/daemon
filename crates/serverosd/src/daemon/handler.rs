@@ -340,8 +340,6 @@ fn clone_machine(app: &App) -> daemon_machine_clone::Machine<'_> {
     }
 }
 
-/// For the actions log: how many backups of the service the machine keeps,
-/// when the panel said.
 /// How long into a backup_to job removing old backups at its destination
 /// may still run: the job's time limit, less a tenth of it (at most a
 /// minute) to stop cleanly and report.
@@ -349,6 +347,8 @@ fn removal_time(timeout: std::time::Duration) -> std::time::Duration {
     timeout - (timeout / 10).min(std::time::Duration::from_secs(60))
 }
 
+/// For the actions log: how many backups of the service the machine keeps,
+/// when the panel said.
 fn kept_note(app: &App, keep: Option<usize>) -> String {
     if keep.is_none() {
         return String::new();

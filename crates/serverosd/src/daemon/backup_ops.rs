@@ -270,7 +270,7 @@ async fn prune_destination(
             failed: Some(why.to_string()),
         })
     };
-    if !(daemon_backup::MIN_KEEP..=daemon_backup::MAX_KEEP).contains(&keep.keep) {
+    if !(destination::MIN_KEEP..=destination::MAX_KEEP).contains(&keep.keep) {
         return failed("destination_keep is from 2 to 90, so nothing was removed");
     }
     let BackupDestination::S3 {
