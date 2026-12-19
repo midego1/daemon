@@ -3,6 +3,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+pub mod destination;
 pub mod load;
 pub mod remote;
 pub mod retention;

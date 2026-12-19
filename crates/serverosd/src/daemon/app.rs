@@ -47,6 +47,8 @@ pub struct App {
     pub tails: Mutex<HashMap<Uuid, LogTail>>,
     pub deployer: Deployer,
     pub snapshotter: Snapshotter,
+    /// Removal passes at backups' destinations, one per service at a time.
+    pub destination_passes: daemon_backup::destination::Passes,
     pub files: RwLock<Files>,
     pub supervisor: Supervisor,
     pub guard: RollbackGuard,
@@ -137,6 +139,7 @@ impl App {
                 limits.disk_high_water_percent,
                 daemon_backup::DEFAULT_RETENTION,
             ),
+            destination_passes: Default::default(),
             sessions: Sessions::new(
                 std::time::Duration::from_secs(limits.terminal_idle_timeout_secs),
                 false,

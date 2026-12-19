@@ -7,6 +7,7 @@ description = "Snapshots and restores: native database dumps, tar for files, loc
 
 [dependencies]
 daemon-core.workspace = true
+daemon-capability.workspace = true
 daemon-protocol.workspace = true
 daemon-state.workspace = true
 daemon-jobs.workspace = true

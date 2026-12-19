@@ -24,6 +24,10 @@ pub struct Manifest {
     pub total_bytes: u64,
     #[serde(default)]
     pub uploaded_to: Option<String>,
+    /// The machine that uploaded it, by the id it was enrolled with. An
+    /// S3 destination's retention only ever removes this machine's backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,7 +86,7 @@ pub fn write_manifest(dir: &Path, manifest: &Manifest) -> std::io::Result<()> {
 /// `-2`, `-3` and so on added in the order they were taken. Between two
 /// reasons started in the same second the order isn't known, and the
 /// reason's name decides, so it never changes from one listing to the next.
-fn taken_order(m: &Manifest) -> (i64, i64, &str, u32, &str) {
+pub(crate) fn taken_order(m: &Manifest) -> (i64, i64, &str, u32, &str) {
     let mut parts = m.id.splitn(3, '-');
     let started = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
     let reason = parts.next().unwrap_or_default();
@@ -614,6 +618,7 @@ impl Snapshotter {
             files,
             total_bytes: total,
             uploaded_to: None,
+            machine: None,
         };
         write_manifest(dir, &manifest).map_err(|e| Failure::new("record", e.to_string()))?;
 
@@ -2226,6 +2231,7 @@ mod tests {
             files: vec![],
             total_bytes: 0,
             uploaded_to: None,
+            machine: None,
         };
         std::fs::write(
             dir.join("manifest.json"),

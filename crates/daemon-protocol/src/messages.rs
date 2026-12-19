@@ -978,9 +978,25 @@ pub enum Job {
         destination: BackupDestination,
         /// How many of the service's backups the machine keeps, the oldest
         /// removed beyond it; at least 2. Older panels don't send it, and the
-        /// daemon then keeps its default.
+        /// daemon then keeps its default. It never removes anything at the
+        /// destination.
         #[serde(default)]
         keep: Option<usize>,
+        /// How many of the service's backups an S3 destination keeps, 2 to
+        /// 90. Once the backup is sent and counted, this machine's oldest
+        /// backups of the service there beyond the number are removed: only
+        /// those under `prefix`, in the service's folder, whose manifest
+        /// names this machine, this service and that snapshot. Newest means
+        /// taken last, and the backup just sent is never removed. Without
+        /// it (older panels) nothing there is listed or removed.
+        ///
+        /// The result then has `removed_at_destination`, the snapshots
+        /// removed, oldest first; and `destination_prune_failed`, why, when
+        /// removing failed, stopped for the time limit, or was never tried (a
+        /// number out of range, an SFTP destination). Removing never fails
+        /// the backup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_keep: Option<usize>,
     },
     BackupReceiver {
         /// The one key to add (panels before key lists).
@@ -2767,19 +2783,39 @@ mod tests {
             "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
             "destination": destination.clone(),
         });
-        let Job::BackupTo { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+        let Job::BackupTo {
+            keep,
+            destination_keep,
+            ..
+        } = serde_json::from_value::<Job>(raw).unwrap()
+        else {
             panic!("not a backup_to job");
         };
         assert_eq!(keep, None, "older panels send no keep");
+        assert_eq!(destination_keep, None, "nor a number for the destination");
 
         let raw = serde_json::json!({
             "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
-            "destination": destination, "keep": 3,
+            "destination": destination.clone(), "keep": 3,
         });
         let Job::BackupTo { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
             panic!("not a backup_to job");
         };
         assert_eq!(keep, Some(3));
+
+        let raw = serde_json::json!({
+            "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
+            "destination": destination, "keep": 3, "destination_keep": 30,
+        });
+        let Job::BackupTo {
+            keep,
+            destination_keep,
+            ..
+        } = serde_json::from_value::<Job>(raw).unwrap()
+        else {
+            panic!("not a backup_to job");
+        };
+        assert_eq!((keep, destination_keep), (Some(3), Some(30)));
 
         let raw = serde_json::json!({"type": "restore", "service": "db", "snapshot": "1-manual"});
         assert_eq!(

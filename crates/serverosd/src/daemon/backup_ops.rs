@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daemon_audit::Actor;
+use daemon_backup::destination::{self, Pass, Pruned};
 use daemon_backup::remote::{self, S3Target};
 use daemon_backup::{Manifest, Snapshotter, Strategy};
-use daemon_capability::{MachineOp, Operation, Request};
+use daemon_capability::{DataOp, Grant, MachineOp, Operation, Request};
 use daemon_jobs::{run_child, Failure, JobContext};
 use daemon_protocol::BackupDestination;
 use daemon_services::ManagedService;
@@ -127,6 +128,19 @@ pub async fn take_local(
         .await
 }
 
+/// What a `backup_to` with `destination_keep` needs to remove old backups
+/// at its destination once the new one is sent.
+pub struct DestinationKeep<'a> {
+    pub keep: usize,
+    /// When removing must have stopped, for the job's time limit.
+    pub stop_by: tokio::time::Instant,
+    /// Asks the broker for one removal, which writes it to actions.log.
+    pub authorize: &'a (dyn Fn(Operation) -> Result<Grant, Failure> + Sync),
+    /// The job's cancel signal.
+    pub cancel: tokio::sync::watch::Receiver<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn backup_to(
     app: &App,
     ctx: &JobContext,
@@ -135,6 +149,8 @@ pub async fn backup_to(
     prefix: &str,
     destination: &BackupDestination,
     keep: Option<usize>,
+    machine: &str,
+    destination_keep: Option<DestinationKeep<'_>>,
 ) -> Result<Value, Failure> {
     // Before anything is copied: where it would go has to be a plain path.
     check_object_path(&object_base(prefix, &service.name, "snapshot"))?;
@@ -189,6 +205,10 @@ pub async fn backup_to(
         BackupDestination::Sftp { host, .. } => format!("sftp://{host}/{base}"),
     };
     manifest.uploaded_to = Some(location.clone());
+    manifest.machine = Some(machine.to_string());
+    // From before its manifest is there until its own pass is over, no
+    // other pass for the service removes it.
+    let _sending = app.destination_passes.sending(&service.name, &manifest.id);
     let sent = send(ctx, &dir, &manifest, &base, destination).await;
     let finished = uploading
         .finish(sent.is_ok(), &mut cancel, &ctx.progress)
@@ -196,7 +216,133 @@ pub async fn backup_to(
     sent?;
     finished?;
 
-    Ok(summary(&manifest, &location))
+    let mut result = summary(&manifest, &location);
+    // Only once the backup is sent and counted, and outside the service's
+    // lock: a deploy or restore never waits for this.
+    let pruned = prune_destination(
+        &app.destination_passes,
+        &service.name,
+        prefix,
+        destination,
+        machine,
+        &manifest.id,
+        destination_keep,
+    )
+    .await;
+    if let Some(pruned) = pruned {
+        ctx.progress.line(report_pruned(&mut result, pruned)).await;
+    }
+    Ok(result)
+}
+
+/// Puts what a removal pass did in a `backup_to` result, and says it in a
+/// line for the job's log.
+fn report_pruned(result: &mut Value, pruned: Pruned) -> String {
+    let mut line = format!(
+        "removed {} older backups at the destination",
+        pruned.removed.len()
+    );
+    result["removed_at_destination"] = json!(pruned.removed);
+    if let Some(why) = pruned.failed {
+        line.push_str(&format!("; stopped: {why}"));
+        result["destination_prune_failed"] = json!(why);
+    }
+    line
+}
+
+/// Removes this machine's oldest backups of `service` at an S3 destination
+/// beyond the number kept, one pass per service at a time. Without a
+/// number, None: nothing there is listed or removed. Nothing in it fails
+/// the backup: the result says what happened.
+async fn prune_destination(
+    passes: &destination::Passes,
+    service: &str,
+    prefix: &str,
+    destination: &BackupDestination,
+    machine: &str,
+    sent: &str,
+    keep: Option<DestinationKeep<'_>>,
+) -> Option<Pruned> {
+    let keep = keep?;
+    let failed = |why: &str| {
+        Some(Pruned {
+            removed: Vec::new(),
+            failed: Some(why.to_string()),
+        })
+    };
+    if !(daemon_backup::MIN_KEEP..=daemon_backup::MAX_KEEP).contains(&keep.keep) {
+        return failed("destination_keep is from 2 to 90, so nothing was removed");
+    }
+    let BackupDestination::S3 {
+        endpoint,
+        region,
+        bucket,
+        access_key,
+        secret_key,
+        path_style,
+    } = destination
+    else {
+        return failed("old backups are only removed at S3 destinations");
+    };
+    let Some((_turn, also_keep)) = passes.turn(service, keep.stop_by).await else {
+        return failed("another removal for this service ran up to the job's time limit");
+    };
+    let target = S3Target {
+        endpoint: endpoint.clone(),
+        region: region.clone(),
+        bucket: bucket.clone(),
+        access_key: access_key.clone(),
+        secret_key: secret_key.clone(),
+        path_style: *path_style,
+    };
+    let host = target.host();
+    let egress = move |h: &str| h == host;
+    let store = remote::S3Store::new(&target, &egress);
+    let ledger = Broker {
+        authorize: keep.authorize,
+        service,
+        bucket,
+        prefix,
+    };
+    let pass = Pass {
+        machine,
+        service,
+        prefix,
+        sent,
+        keep: keep.keep,
+        also_keep,
+        stop_by: keep.stop_by,
+        cancel: keep.cancel,
+    };
+    Some(destination::prune(&store, &ledger, &pass).await)
+}
+
+/// Each removal at a destination, through the broker: refused unless it's
+/// the service's own backup under the job's prefix, and written to
+/// actions.log before it happens.
+struct Broker<'a> {
+    authorize: &'a (dyn Fn(Operation) -> Result<Grant, Failure> + Sync),
+    service: &'a str,
+    bucket: &'a str,
+    prefix: &'a str,
+}
+
+impl destination::Ledger for Broker<'_> {
+    type Entry = Grant;
+
+    fn before(&self, key: &str) -> Result<Grant, String> {
+        (self.authorize)(Operation::Data(DataOp::RemoveUploaded {
+            service: self.service.to_string(),
+            bucket: self.bucket.to_string(),
+            prefix: self.prefix.to_string(),
+            key: key.to_string(),
+        }))
+        .map_err(|e| e.message)
+    }
+
+    fn after(&self, grant: Grant, result: &Result<(), String>) {
+        grant.finish(result, None);
+    }
 }
 
 /// Uploads a snapshot's files, then its manifest.
@@ -277,16 +423,7 @@ fn summary(manifest: &Manifest, location: &str) -> Value {
 }
 
 fn object_base(prefix: &str, service: &str, snapshot: &str) -> String {
-    let service: String = service
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let service = daemon_capability::uploads::service_folder(service);
 
     [prefix.trim_matches('/'), &service, snapshot]
         .into_iter()
@@ -1219,6 +1356,7 @@ mod tests {
                 .collect(),
             total_bytes: 0,
             uploaded_to: None,
+            machine: None,
         };
         std::fs::write(
             folder.join("manifest.json"),
@@ -1746,6 +1884,95 @@ mod tests {
         assert_eq!(
             entries_to_move(&names),
             vec!["acme".to_string(), "web-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_result_says_what_was_removed_at_the_destination_and_why_it_stopped() {
+        let mut result = json!({"snapshot": "300-scheduled"});
+        let line = report_pruned(
+            &mut result,
+            Pruned {
+                removed: vec!["100-scheduled".into(), "200-scheduled".into()],
+                failed: None,
+            },
+        );
+        assert_eq!(line, "removed 2 older backups at the destination");
+        assert_eq!(
+            result["removed_at_destination"],
+            json!(["100-scheduled", "200-scheduled"])
+        );
+        assert!(result.get("destination_prune_failed").is_none());
+
+        let mut result = json!({"snapshot": "300-scheduled"});
+        report_pruned(
+            &mut result,
+            Pruned {
+                removed: vec![],
+                failed: Some("storage answered HTTP 403: AccessDenied".into()),
+            },
+        );
+        assert_eq!(result["removed_at_destination"], json!([]));
+        assert_eq!(
+            result["destination_prune_failed"],
+            "storage answered HTTP 403: AccessDenied"
+        );
+    }
+
+    fn s3_destination() -> BackupDestination {
+        BackupDestination::S3 {
+            endpoint: "s3.example.invalid".into(),
+            region: "eu-west-1".into(),
+            bucket: "backups".into(),
+            access_key: "AKIAFAKEFAKEFAKE".into(),
+            secret_key: "test-secret".into(),
+            path_style: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_number_for_the_destination_nothing_there_is_listed_or_removed() {
+        let passes = daemon_backup::destination::Passes::default();
+        let refuse = |_: Operation| -> Result<Grant, Failure> { panic!("nothing is removed") };
+        let stop_by = tokio::time::Instant::now() + Duration::from_secs(60);
+        let prune = |destination: BackupDestination, keep: Option<usize>| {
+            let passes = passes.clone();
+            async move {
+                prune_destination(
+                    &passes,
+                    "db",
+                    "acme",
+                    &destination,
+                    "m1",
+                    "300-scheduled",
+                    keep.map(|keep| DestinationKeep {
+                        keep,
+                        stop_by,
+                        authorize: &refuse,
+                        cancel: tokio::sync::watch::channel(false).1,
+                    }),
+                )
+                .await
+            }
+        };
+
+        // Returns before it makes a store, so before any request.
+        assert_eq!(prune(s3_destination(), None).await, None);
+        for keep in [0, 1, 91] {
+            let pruned = prune(s3_destination(), Some(keep)).await.unwrap();
+            assert!(pruned.failed.unwrap().contains("from 2 to 90"), "{keep}");
+        }
+        let sftp = BackupDestination::Sftp {
+            host: "backup.example".into(),
+            port: 22,
+            user: "u".into(),
+            private_key: "test-key".into(),
+            host_key: None,
+        };
+        let pruned = prune(sftp, Some(7)).await.unwrap();
+        assert_eq!(
+            pruned.failed.as_deref(),
+            Some("old backups are only removed at S3 destinations")
         );
     }
 
