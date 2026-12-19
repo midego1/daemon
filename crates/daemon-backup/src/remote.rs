@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use daemon_http::{Client, Trust};
 use daemon_jobs::Failure;
@@ -70,17 +71,38 @@ pub fn sign_put(
     body_sha256: &str,
     timestamp: &str,
 ) -> Vec<(String, String)> {
+    let uri = target.canonical_uri(key);
+    sign(
+        target,
+        "PUT",
+        &target.url(key),
+        &uri,
+        "",
+        body_sha256,
+        timestamp,
+    )
+}
+
+/// SigV4 headers for a request to `url`, whose path is `uri` and whose
+/// query is `query`, both already in canonical form.
+fn sign(
+    target: &S3Target,
+    method: &str,
+    url: &str,
+    uri: &str,
+    query: &str,
+    body_sha256: &str,
+    timestamp: &str,
+) -> Vec<(String, String)> {
     let date = &timestamp[..8];
     // S3 checks the signature against the Host it receives. A URL that
     // doesn't parse is never sent, so the fallback signs nothing real.
-    let host = daemon_http::host_header(&target.url(key)).unwrap_or_else(|| target.host());
+    let host = daemon_http::host_header(url).unwrap_or_else(|| target.host());
     let canonical_headers =
         format!("host:{host}\nx-amz-content-sha256:{body_sha256}\nx-amz-date:{timestamp}\n");
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    let canonical_request = format!(
-        "PUT\n{}\n\n{canonical_headers}\n{signed_headers}\n{body_sha256}",
-        target.canonical_uri(key)
-    );
+    let canonical_request =
+        format!("{method}\n{uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{body_sha256}");
     let scope = format!("{date}/{}/s3/aws4_request", target.region);
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
@@ -101,6 +123,244 @@ pub fn sign_put(
         ("x-amz-content-sha256".into(), body_sha256.into()),
         ("Authorization".into(), format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}", target.access_key)),
     ]
+}
+
+fn now_stamp() -> Result<String, String> {
+    time::OffsetDateTime::now_utc()
+        .format(&time::macros::format_description!(
+            "[year][month][day]T[hour][minute][second]Z"
+        ))
+        .map_err(|e| e.to_string())
+}
+
+/// The SHA-256 of an empty body, which a list, read or delete sends.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// The most pages of a listing read, 1000 keys each: far more than one
+/// service's backups at a destination, and a listing past it fails.
+const MAX_LIST_PAGES: usize = 50;
+
+/// The largest object [`S3Store::get`] reads: a manifest, never a backup.
+const MAX_GET: usize = 4 * 1024 * 1024;
+
+/// Lists, reads and deletes objects in a bucket, over the same endpoint
+/// and key a backup is uploaded with. Each request gives up after
+/// `timeout`.
+pub struct S3Store<'a> {
+    target: &'a S3Target,
+    egress_ok: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
+impl<'a> S3Store<'a> {
+    pub fn new(target: &'a S3Target, egress_ok: &'a (dyn Fn(&str) -> bool + Sync)) -> Self {
+        Self { target, egress_ok }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        key: &str,
+        query: &str,
+        timeout: Duration,
+    ) -> Result<daemon_http::Response, String> {
+        let host = self.target.host();
+        if !(self.egress_ok)(&host) {
+            return Err(format!("{host} is not a configured storage endpoint"));
+        }
+        let uri = self.target.canonical_uri(key);
+        let url = match query {
+            "" => format!("https://{host}{uri}"),
+            query => format!("https://{host}{uri}?{query}"),
+        };
+        let headers = sign(
+            self.target,
+            method,
+            &url,
+            &uri,
+            query,
+            EMPTY_SHA256,
+            &now_stamp()?,
+        );
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let response = Client::new(Trust::WebPki, "serverosd-backup")
+            .with_timeout(timeout)
+            .with_max_body(MAX_GET)
+            .send(method, &url, &header_refs)
+            .await
+            .map_err(|e| e.to_string())?;
+        if (200..300).contains(&response.status) {
+            Ok(response)
+        } else {
+            Err(storage_error(response.status, &response.text()))
+        }
+    }
+
+    /// One page of the keys under `prefix`.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<ListPage, String> {
+        let mut pairs = vec![("list-type", "2"), ("prefix", prefix)];
+        if let Some(token) = token {
+            pairs.push(("continuation-token", token));
+        }
+        let response = self.request("GET", "", &query(&pairs), timeout).await?;
+        Ok(parse_list(&response.text()))
+    }
+
+    pub async fn get(&self, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+        Ok(self.request("GET", key, "", timeout).await?.body)
+    }
+
+    pub async fn delete(&self, key: &str, timeout: Duration) -> Result<(), String> {
+        self.request("DELETE", key, "", timeout).await.map(|_| ())
+    }
+}
+
+/// A canonical query string: pairs sorted by name, names and values encoded
+/// as SigV4 wants (a `/` too), so the same string is signed and sent.
+fn query(pairs: &[(&str, &str)]) -> String {
+    let mut pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(k, v)| {
+            (
+                uri_encode(k).replace('/', "%2F"),
+                uri_encode(v).replace('/', "%2F"),
+            )
+        })
+        .collect();
+    pairs.sort();
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Every key under `prefix`, a page at a time: `page` is asked for the
+/// first page with None, then for each next one with the token the last
+/// gave. Past [`MAX_LIST_PAGES`], or when a page says there's more but not
+/// where, it fails rather than return part of a listing as all of it.
+pub async fn list_all<F, Fut>(prefix: &str, mut page: F) -> Result<Vec<String>, String>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<ListPage, String>>,
+{
+    let mut keys = Vec::new();
+    let mut token = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let ListPage {
+            keys: more,
+            truncated,
+            next,
+        } = page(token.take()).await?;
+        keys.extend(more);
+        match (truncated, next) {
+            (false, _) => return Ok(keys),
+            (true, Some(next)) => token = Some(next),
+            (true, None) => {
+                return Err(format!(
+                    "the listing of {prefix} was cut short without saying where it goes on"
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "more than {MAX_LIST_PAGES} pages of objects under {prefix}"
+    ))
+}
+
+/// What a failed request says: the status and S3's error code and message,
+/// never the rest of the body, which can echo the access key's id.
+fn storage_error(status: u16, body: &str) -> String {
+    let detail: Vec<String> = ["Code", "Message"]
+        .iter()
+        .filter_map(|name| element(body, name))
+        .map(|text| text.chars().filter(|c| !c.is_control()).take(200).collect())
+        .collect();
+    if detail.is_empty() {
+        format!("storage answered HTTP {status}")
+    } else {
+        format!("storage answered HTTP {status}: {}", detail.join(": "))
+    }
+}
+
+/// One page of a ListObjectsV2 answer.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ListPage {
+    pub keys: Vec<String>,
+    /// Whether there's more after this page.
+    pub truncated: bool,
+    /// The token for the next page.
+    pub next: Option<String>,
+}
+
+/// The keys in a ListObjectsV2 answer, and where the next page starts.
+pub fn parse_list(xml: &str) -> ListPage {
+    let keys = xml
+        .split("<Contents>")
+        .skip(1)
+        .filter_map(|contents| element(contents, "Key"))
+        .collect();
+    let truncated = element(xml, "IsTruncated").is_some_and(|t| t == "true");
+    let next = element(xml, "NextContinuationToken").filter(|t| !t.is_empty());
+    ListPage {
+        keys,
+        truncated,
+        next,
+    }
+}
+
+/// The text of the first `<name>` element in `xml`, unescaped.
+fn element(xml: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    Some(unescape(&xml[start..end]))
+}
+
+/// XML's five named entities and numeric ones; anything else is left as is.
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let decoded = rest.find(';').and_then(|end| {
+            let entity = &rest[1..end];
+            let c = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity
+                    .strip_prefix("#x")
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32),
+            };
+            c.map(|c| (c, end))
+        });
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub async fn upload(
@@ -253,5 +513,107 @@ mod tests {
 
         target.path_style = false;
         assert_eq!(target.host(), "b.fsn1.your-objectstorage.com");
+    }
+
+    #[test]
+    fn a_listing_page_gives_its_keys_unescaped_and_where_the_next_starts() {
+        let xml = "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>true</IsTruncated>\
+            <Contents><Key>p/db/1-x/a&amp;b.sql</Key><Size>1</Size></Contents>\
+            <Contents><Key>p/db/1-x/manifest.json</Key></Contents>\
+            <NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken>\
+            </ListBucketResult>";
+        assert_eq!(
+            parse_list(xml),
+            ListPage {
+                keys: vec!["p/db/1-x/a&b.sql".into(), "p/db/1-x/manifest.json".into()],
+                truncated: true,
+                next: Some("1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=".into()),
+            }
+        );
+        assert_eq!(
+            parse_list("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"),
+            ListPage::default()
+        );
+        // The token is sent as it was signed: sorted, `/`, `+` and `=` encoded.
+        assert_eq!(
+            query(&[
+                ("prefix", "p/db/"),
+                ("list-type", "2"),
+                ("continuation-token", "a/b+c=")
+            ]),
+            "continuation-token=a%2Fb%2Bc%3D&list-type=2&prefix=p%2Fdb%2F"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_follows_every_page_and_never_returns_part_of_one() {
+        let pages = |count: usize, last_token: bool| {
+            move |token: Option<String>| {
+                let n: usize = token.map_or(0, |t| t.parse().unwrap());
+                let more = n + 1 < count;
+                let page = ListPage {
+                    keys: (0..1000).map(|k| format!("p/{n}/{k}")).collect(),
+                    truncated: more,
+                    next: (more && (last_token || n + 2 < count)).then(|| (n + 1).to_string()),
+                };
+                async move { Ok(page) }
+            }
+        };
+
+        let keys = list_all("p/", pages(3, true)).await.unwrap();
+        assert_eq!(keys.len(), 3000);
+        assert_eq!(keys[2999], "p/2/999");
+
+        let cut = list_all("p/", pages(3, false)).await.unwrap_err();
+        assert!(cut.contains("cut short"), "{cut}");
+        let endless = list_all("p/", pages(MAX_LIST_PAGES + 1, true))
+            .await
+            .unwrap_err();
+        assert!(endless.contains("more than 50 pages"), "{endless}");
+    }
+
+    #[test]
+    fn a_refusal_says_only_s3s_code_and_message() {
+        let body = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message>\
+            <AWSAccessKeyId>AKIAFAKEFAKEFAKE</AWSAccessKeyId></Error>";
+        assert_eq!(
+            storage_error(403, body),
+            "storage answered HTTP 403: AccessDenied: Access Denied"
+        );
+        assert_eq!(storage_error(502, "<html>"), "storage answered HTTP 502");
+    }
+
+    #[test]
+    fn signs_a_listing_as_aws_documents_it() {
+        // AWS's own example of a signed GET with a query, with its example
+        // key: "GET Bucket (List Objects)" in the SigV4 header documentation.
+        let target = S3Target {
+            endpoint: "s3.amazonaws.com".into(),
+            region: "us-east-1".into(),
+            bucket: "examplebucket".into(),
+            access_key: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            path_style: false,
+        };
+        let uri = target.canonical_uri("");
+        let query = query(&[("max-keys", "2"), ("prefix", "J")]);
+        let url = format!("https://{}{uri}?{query}", target.host());
+        let headers = sign(
+            &target,
+            "GET",
+            &url,
+            &uri,
+            &query,
+            EMPTY_SHA256,
+            "20130524T000000Z",
+        );
+
+        assert_eq!(
+            url,
+            "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J"
+        );
+        assert!(headers[2].1.ends_with(
+            "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        ));
     }
 }

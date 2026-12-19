@@ -139,6 +139,16 @@ impl Client {
         self.request("GET", url, &[], None).await
     }
 
+    /// A request with headers and no body: a signed GET or DELETE.
+    pub async fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Response, HttpError> {
+        self.request(method, url, headers, None).await
+    }
+
     pub async fn post_json<T: serde::Serialize>(
         &self,
         url: &str,
