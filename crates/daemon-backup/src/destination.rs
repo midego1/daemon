@@ -1039,6 +1039,22 @@ mod tests {
         assert_eq!(pruned.removed, ["50-scheduled", "100-scheduled"]);
         assert_eq!(pruned.kept_last_good, None);
 
+        // A failed one beyond the number goes: it never stands in, even
+        // when the only newer ones are pre-restore snapshots.
+        let s3 = FakeS3::default();
+        s3.checked("100-scheduled", "failed");
+        for id in ["200-prerestore", "300-prerestore"] {
+            s3.ours(id);
+            let key = format!("{FOLDER}/{id}/manifest.json");
+            let mut pre_restore: serde_json::Value =
+                serde_json::from_slice(&s3.get(&key, REQUEST_TIMEOUT).await.unwrap()).unwrap();
+            pre_restore["reason"] = PRE_RESTORE.into();
+            s3.put(&key, serde_json::to_vec(&pre_restore).unwrap());
+        }
+        let pruned = prune(&s3, &Lines::default(), &pass("300-prerestore", 2)).await;
+        assert_eq!(pruned.kept_last_good, None);
+        assert_eq!(pruned.removed, ["100-scheduled"]);
+
         // Never a pre-restore snapshot, even marked as passed, nor one a
         // pass cut short.
         let s3 = FakeS3::default();
