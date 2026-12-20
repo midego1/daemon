@@ -139,12 +139,27 @@ what it has by changing `[integrations]` in `/etc/serveros/daemon.toml`:
 [integrations]
 proxy = "caddy"      # caddy | nginx | none
 firewall = "ufw"     # ufw | nftables | iptables | none
+# proxy_address = "203.0.113.11"   # optional: sites listen on this address only
 ```
 
 - **Proxy**: one site file per deployed service in a directory ServerOS
   owns (`/etc/caddy/serveros.d` or `/etc/nginx/serveros.d`), validated
   before reload, reverted if validation fails. Caddy handles TLS itself;
   with nginx, TLS stays whatever certbot or the operator set up.
+- **One address**: on a machine with several IP addresses, set
+  `proxy_address` (IPv4 or IPv6, never `0.0.0.0` or `::`) and the sites
+  ServerOS writes listen on that address only, so other programs can have
+  ports 80 and 443 on the others. Caddy sites get `bind <address>` (its
+  HTTP to HTTPS redirect follows), nginx sites `listen <address>:80` and
+  `:443`. Restart the daemon after changing it (`systemctl restart
+  serverosd`): about 30 seconds later it rewrites the sites it wrote,
+  checks them and reloads the proxy, or puts them back if the proxy won't
+  take them. Sites in your own Caddyfile or
+  nginx config (Debian's default nginx site, say) still listen where they
+  say. Apache and Traefik listen where their own config says (`Listen` in
+  `ports.conf`, the entry points in `traefik.toml`); a Traefik ServerOS
+  installs gets the address in its entry points. With a tunnel, point its
+  routes at `http://<address>:80`.
 - **Wildcard subdomains**: a service on `*.example.com` gets a Caddy site
   with on-demand TLS, so each subdomain gets its own certificate the first
   time it's visited, over the usual HTTP challenge, with no DNS provider.

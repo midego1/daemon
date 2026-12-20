@@ -230,6 +230,14 @@ pub enum FirewallBackend {
 pub struct IntegrationsConfig {
     pub proxy: ProxyBackend,
     pub firewall: FirewallBackend,
+    /// The one address the sites ServerOS writes listen on, so other
+    /// programs can have ports 80 and 443 on the machine's other
+    /// addresses. Caddy and nginx sites only: Apache and Traefik listen
+    /// where their own config says. Left out, sites listen on every
+    /// address. Only written when set, so a config that never set it
+    /// still loads on an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_address: Option<std::net::IpAddr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -430,6 +438,14 @@ impl Config {
             ));
         }
 
+        if let Some(address) = self.integrations.proxy_address {
+            if address.to_canonical().is_unspecified() {
+                return Err(ConfigError::Invalid(format!(
+                    "integrations.proxy_address must be one of the machine's own addresses, not {address}. Leave it out for sites to listen on every address"
+                )));
+            }
+        }
+
         Ok(())
     }
 
@@ -581,6 +597,93 @@ mod tests {
 
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn a_proxy_address_is_only_written_when_set_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+
+        // Left out: nothing in the file, and a config written before there
+        // was such a setting loads unchanged.
+        let config = Config::new("api.serveros.com", "mch_1");
+        assert_eq!(config.integrations.proxy_address, None);
+        config.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("proxy_address"), "{text}");
+        assert_eq!(Config::load(&path).unwrap(), config);
+        std::fs::write(
+            &path,
+            "version = 1\n[panel]\nhost = \"x\"\n[machine]\nid = \"m\"\n[integrations]\nproxy = \"caddy\"\nfirewall = \"ufw\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().integrations.proxy_address,
+            None
+        );
+
+        // Set, in either family: kept by every save (IPv6 in its short form).
+        for (written, address) in [
+            ("203.0.113.11", "203.0.113.11"),
+            ("2001:db8::11", "2001:db8::11"),
+            ("2001:0db8:0000::0011", "2001:db8::11"),
+        ] {
+            std::fs::write(
+                &path,
+                format!("version = 1\n[panel]\nhost = \"x\"\n[machine]\nid = \"m\"\n[integrations]\nproxy = \"nginx\"\nproxy_address = \"{written}\"\n"),
+            )
+            .unwrap();
+            let loaded = Config::load(&path).unwrap();
+            assert_eq!(
+                loaded.integrations.proxy_address,
+                Some(address.parse().unwrap())
+            );
+            assert_eq!(loaded.integrations.proxy, ProxyBackend::Nginx);
+            loaded.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("proxy_address = \"{address}\"")),
+                "{text}"
+            );
+            assert_eq!(Config::load(&path).unwrap(), loaded);
+        }
+    }
+
+    #[test]
+    fn a_proxy_address_must_be_one_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+        for every in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            std::fs::write(
+                &path,
+                format!("version = 1\n[panel]\nhost = \"x\"\n[machine]\nid = \"m\"\n[integrations]\nproxy_address = \"{every}\"\n"),
+            )
+            .unwrap();
+            match Config::load(&path) {
+                Err(ConfigError::Invalid(message)) => {
+                    assert!(message.contains("integrations.proxy_address"), "{message}");
+                    assert!(message.contains("Leave it out"), "{message}");
+                }
+                other => panic!("{every}: {other:?}"),
+            }
+        }
+
+        // Not an address at all, or with a port: the file doesn't parse.
+        for bad in ["\"203.0.113.11:80\"", "\"example.com\"", "\"\"", "11"] {
+            std::fs::write(
+                &path,
+                format!("version = 1\n[panel]\nhost = \"x\"\n[machine]\nid = \"m\"\n[integrations]\nproxy_address = {bad}\n"),
+            )
+            .unwrap();
+            assert!(
+                matches!(Config::load(&path), Err(ConfigError::Parse { .. })),
+                "{bad}"
+            );
+        }
+
+        let mut config = Config::new("api.serveros.com", "mch_1");
+        config.integrations.proxy_address = Some("::".parse().unwrap());
+        assert!(config.save(&path).is_err());
     }
 
     #[test]

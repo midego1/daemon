@@ -146,7 +146,9 @@ Then the daemon's own: `/etc/serveros/tunnel.env` (a Cloudflare Tunnel's
 token) is taken from the copy, or removed if the copy has none; daemon.toml
 takes the copy's settings but keeps this machine's `version`, `[panel]` and
 `[machine]` (from a newer daemon's settings it can't read, only
-`[integrations]` and `[files]`); state.db takes the copy's app state in
+`[integrations]` and `[files]`), and this machine's own
+`integrations.proxy_address`, since the copy's is an address only the copy
+has; state.db takes the copy's app state in
 place of its own, the backups kept moving to this machine's id. The
 staging folder, the receiver's account home and the sudoers rule go, and
 systemd reloads its units. With `reboot`, the machine restarts about ten

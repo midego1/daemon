@@ -748,9 +748,16 @@ pub enum EventKind {
     DaemonRestarted,
     ClockSkew,
     PreExisting,
-    /// A deploy's one-time OpenBao token was turned down before it ran
-    /// out: someone else unwrapped it first.
+    /// OpenBao turned down a deploy's one-time token while it still had
+    /// more than 30 seconds left by the clock clue: it may already have
+    /// been used, which OpenBao's answer can't prove.
     SecretTokenUsed,
+    /// A deploy's one-time OpenBao token wasn't made by reading the path
+    /// the panel named (`data.path`): it was made for another path
+    /// (`data.reason` "other_path") or by `sys/wrapping/wrap`
+    /// ("wrap_route"). It was not unwrapped. Panels that don't know this
+    /// kind ignore it.
+    SecretTokenMismatch,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -967,10 +974,41 @@ pub enum Job {
         #[serde(default)]
         keep: Option<usize>,
     },
+    /// Back a service up on the machine. The result is the backup's
+    /// manifest.
+    ///
+    /// Daemons that check their backups also give, all optional:
+    ///
+    /// - in the manifest, `checked` (`passed`, `failed` or `not_checked`)
+    ///   and `took_ms` (the dump and its check). `checked` is written as
+    ///   `not_checked` before the check starts, so one cut off never reads
+    ///   as passed. Manifests from before checks have neither.
+    /// - `verify`: the check of the machine's copy, made before older
+    ///   backups are pruned, with `outcome` (as `checked`), `method` (like
+    ///   `gzip -t`) and `message`. It shows the files are whole, not that
+    ///   they restore. One that doesn't pass doesn't fail the job.
+    /// - `snapshots_on_machine`: the service's snapshot ids still on the
+    ///   machine after pruning, oldest first: ones still being checked or
+    ///   uploaded included, failed uploads left out.
+    /// - `kept_last_good`: the id of the last good backup, when it was kept
+    ///   beyond the number. That's the newest that passed its check; until
+    ///   one has, the newest from before checks; failing that, the newest
+    ///   that couldn't be checked. Never one that failed its check, and
+    ///   never a pre-restore or pre-deploy snapshot. It isn't pruned while
+    ///   it's the last good one, so at most one more than the number is
+    ///   kept.
     Backup {
         service: String,
         reason: String,
     },
+    /// Back a service up and send it to `destination`, under
+    /// `<prefix>/<service>/<snapshot>/`. The result has `snapshot`,
+    /// `strategy`, `bytes`, `files` and `location`.
+    ///
+    /// Daemons that check their backups also give `verify`,
+    /// `snapshots_on_machine` and `kept_last_good`, as on `Backup`, and
+    /// `duration_ms`: the whole job, upload included. The backup is checked
+    /// before it's sent, and sent whatever the check found.
     BackupTo {
         service: String,
         reason: String,
@@ -1015,6 +1053,9 @@ pub enum Job {
         #[serde(default)]
         public_keys: Option<Vec<String>>,
     },
+    /// Put a snapshot back. The result has `restored` and
+    /// `pre_restore_snapshot`; daemons that check their backups also give
+    /// `snapshots_on_machine`, as on `Backup`.
     Restore {
         service: String,
         snapshot: String,
@@ -2017,7 +2058,7 @@ pub struct SecretWrap {
     pub token: WrapToken,
     /// When the token runs out, in Unix seconds: OpenBao's `creation_time`
     /// plus `ttl` from the `wrap_info` it answered the panel with. A token
-    /// OpenBao turns down before then was used by someone else, which is
+    /// OpenBao turns down before then may already have been used, which is
     /// worth an event of its own; after it, it only ran out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,

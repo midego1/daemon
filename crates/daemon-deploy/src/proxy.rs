@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -183,10 +184,24 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
 fi
 "#;
 
-fn fresh_traefik_config() -> String {
+/// The Traefik config ServerOS writes when it installs Traefik: listening
+/// on every address, or only on `address` (proxy_address) when one is set.
+fn fresh_traefik_config(address: Option<IpAddr>) -> String {
+    let [web, websecure] = [80, 443].map(|port| match address {
+        Some(address) => SocketAddr::new(address, port).to_string(),
+        None => format!(":{port}"),
+    });
     format!(
-        "# Installed by ServerOS. Per-service sites live in serveros.d; Traefik\n# gets and renews their certificates on its own.\n[entryPoints.web]\n  address = \":80\"\n\n[entryPoints.websecure]\n  address = \":443\"\n\n[certificatesResolvers.{TRAEFIK_RESOLVER}.acme]\n  storage = \"/var/lib/traefik/acme.json\"\n  [certificatesResolvers.{TRAEFIK_RESOLVER}.acme.httpChallenge]\n    entryPoint = \"web\"\n\n[providers.file]\n  directory = \"{TRAEFIK_INCLUDE_DIR}\"\n  watch = true\n"
+        "# Installed by ServerOS. Per-service sites live in serveros.d; Traefik\n# gets and renews their certificates on its own.\n[entryPoints.web]\n  address = \"{web}\"\n\n[entryPoints.websecure]\n  address = \"{websecure}\"\n\n[certificatesResolvers.{TRAEFIK_RESOLVER}.acme]\n  storage = \"/var/lib/traefik/acme.json\"\n  [certificatesResolvers.{TRAEFIK_RESOLVER}.acme.httpChallenge]\n    entryPoint = \"web\"\n\n[providers.file]\n  directory = \"{TRAEFIK_INCLUDE_DIR}\"\n  watch = true\n"
     )
+}
+
+/// Whether a Traefik config's entry points listen on `address`, ports 80
+/// and 443, as the one ServerOS writes with proxy_address does.
+fn traefik_listens_on(config: &str, address: IpAddr) -> bool {
+    [80, 443]
+        .iter()
+        .all(|&port| config.contains(&format!("address = \"{}\"", SocketAddr::new(address, port))))
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +217,10 @@ pub struct Proxy {
     /// Where sites write the access logs traffic is counted from, when
     /// it's on.
     pub traffic_dir: PathBuf,
+    /// The one address sites listen on (`proxy_address` in daemon.toml),
+    /// or None for every address. Caddy and nginx sites say it in their
+    /// own files; Apache and Traefik listen where their own config says.
+    pub address: Option<IpAddr>,
 }
 
 /// One app's site: the names it answers to and the port on the machine it
@@ -296,6 +315,9 @@ struct Switches {
     /// certificate the panel sent (fullchain.pem and privkey.pem).
     edge: Option<EdgeSite>,
     origin_dir: Option<PathBuf>,
+    /// The one address Caddy and nginx blocks listen on; None (every
+    /// address) writes them byte for byte as before there was a choice.
+    address: Option<IpAddr>,
 }
 
 impl Switches {
@@ -321,7 +343,13 @@ impl Switches {
             upstream: String::new(),
             edge: None,
             origin_dir: None,
+            address: None,
         }
+    }
+
+    fn with_address(mut self, address: Option<IpAddr>) -> Self {
+        self.address = address;
+        self
     }
 
     fn with_edge(mut self, edge: Option<EdgeSite>, origin_dir: PathBuf) -> Self {
@@ -735,11 +763,22 @@ fn caddy_body(switches: &Switches, upstream_port: u16, forwarded_https: bool) ->
     out
 }
 
+/// The first line of every Caddy site block ServerOS writes when sites
+/// listen on one address: Caddy then listens there only, and so does the
+/// HTTP to HTTPS redirect it adds. Nothing for every address.
+fn caddy_bind(switches: &Switches) -> String {
+    match switches.address {
+        Some(address) => format!("\tbind {address}\n"),
+        None => String::new(),
+    }
+}
+
 /// A block of its own for the www alias, sending it to the main name.
 fn caddy_alias(switches: &Switches, address_prefix: &str, scheme: &str) -> String {
     match switches.www() {
         Some((alias, canonical)) => format!(
-            "\n{address_prefix}{alias} {{\n\tredir {scheme}://{canonical}{{uri}} permanent\n}}\n"
+            "\n{address_prefix}{alias} {{\n{}\tredir {scheme}://{canonical}{{uri}} permanent\n}}\n",
+            caddy_bind(switches)
         ),
         None => String::new(),
     }
@@ -755,6 +794,7 @@ fn render_caddy(
 
     let mut out = format!("{MANAGED_HEADER} Edits here are overwritten on the next deploy.\n");
     out.push_str(&meta_line(domains, upstream_port, switches));
+    let bind = caddy_bind(switches);
 
     if plain_http {
         let names = domains
@@ -764,7 +804,7 @@ fn render_caddy(
             .join(", ");
         out.push_str("# Behind a tunnel: plain HTTP here, the tunnel's edge does HTTPS.\n");
         out.push_str(&format!(
-            "{names} {{\n{}}}\n",
+            "{names} {{\n{bind}{}}}\n",
             caddy_body(switches, upstream_port, true)
         ));
         out.push_str(&caddy_alias(switches, "http://", "https"));
@@ -775,13 +815,13 @@ fn render_caddy(
     // and Caddy gets none of its own.
     if let Some((cert, key)) = switches.origin_cert() {
         out.push_str(&format!(
-            "{} {{\n\ttls {cert} {key}\n{}}}\n",
+            "{} {{\n{bind}\ttls {cert} {key}\n{}}}\n",
             domains.join(", "),
             caddy_body(switches, upstream_port, false)
         ));
         if let Some((alias, canonical)) = switches.www() {
             out.push_str(&format!(
-                "\n{alias} {{\n\ttls {cert} {key}\n\tredir https://{canonical}{{uri}} permanent\n}}\n"
+                "\n{alias} {{\n{bind}\ttls {cert} {key}\n\tredir https://{canonical}{{uri}} permanent\n}}\n"
             ));
         }
         return Ok(out);
@@ -799,7 +839,7 @@ fn render_caddy(
 
     if !plain.is_empty() {
         out.push_str(&format!(
-            "{} {{\n{}}}\n",
+            "{} {{\n{bind}{}}}\n",
             join(&plain),
             caddy_body(switches, upstream_port, false)
         ));
@@ -809,7 +849,7 @@ fn render_caddy(
             out.push('\n');
         }
         out.push_str(&format!(
-            "{} {{\n\ttls {{\n\t\ton_demand\n\t}}\n{}}}\n",
+            "{} {{\n{bind}\ttls {{\n\t\ton_demand\n\t}}\n{}}}\n",
             join(&wildcards),
             caddy_body(switches, upstream_port, false)
         ));
@@ -940,6 +980,16 @@ fn nginx_locations(switches: &Switches, upstream_port: u16, proto: &str, scheme:
 
 const NGINX_ACME: &str = "    location ^~ /.well-known/acme-challenge/ {\n        root /var/lib/serveros-acme;\n        default_type text/plain;\n    }\n";
 
+/// The listen lines of an nginx server block: on every IPv4 and IPv6
+/// address, or on the one address sites are kept to (`[…]` around IPv6).
+fn nginx_listen(switches: &Switches, port: u16, ssl: bool) -> String {
+    let ssl = if ssl { " ssl" } else { "" };
+    match switches.address {
+        Some(address) => format!("    listen {}{ssl};\n", SocketAddr::new(address, port)),
+        None => format!("    listen {port}{ssl};\n    listen [::]:{port}{ssl};\n"),
+    }
+}
+
 /// nginx server blocks for one app. Plain names answer on port 80 for
 /// Let's Encrypt's challenge and, once `tls` (the certificate's folder)
 /// exists, redirect to the HTTPS block. Wildcard names get a plain HTTP
@@ -972,7 +1022,7 @@ fn render_nginx_with(
     let mut out = format!("{MANAGED_HEADER} Edits here are overwritten on the next deploy.\n");
     out.push_str(&meta_line(domains, upstream_port, switches));
     out.push_str(&nginx_upstream(switches, upstream_port));
-    let listen = "    listen 80;\n    listen [::]:80;\n";
+    let listen = nginx_listen(switches, 80, false);
     let names = |list: &[&String]| {
         list.iter()
             .map(|n| n.as_str())
@@ -998,7 +1048,8 @@ fn render_nginx_with(
         match tls {
             Some(dir) => {
                 out.push_str(&format!(
-                    "server {{\n{listen}    server_name {plain_names};\n\n{NGINX_ACME}    location / {{\n        return 301 https://$host$request_uri;\n    }}\n}}\n\nserver {{\n    listen 443 ssl;\n    listen [::]:443 ssl;\n    server_name {plain_names};\n    ssl_certificate {cert};\n    ssl_certificate_key {key};\n    client_max_body_size 100m;\n\n{proxy}}}\n",
+                    "server {{\n{listen}    server_name {plain_names};\n\n{NGINX_ACME}    location / {{\n        return 301 https://$host$request_uri;\n    }}\n}}\n\nserver {{\n{listen_ssl}    server_name {plain_names};\n    ssl_certificate {cert};\n    ssl_certificate_key {key};\n    client_max_body_size 100m;\n\n{proxy}}}\n",
+                    listen_ssl = nginx_listen(switches, 443, true),
                     cert = dir.join("fullchain.pem").display(),
                     key = dir.join("privkey.pem").display(),
                     proxy = nginx_locations(switches, upstream_port, "$scheme", "https"),
@@ -1386,15 +1437,17 @@ fn render_http_only_with(
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!(
-                "{names} {{\n{}}}\n",
+                "{names} {{\n{}{}}}\n",
+                caddy_bind(switches),
                 caddy_body(switches, upstream_port, false)
             ));
             out.push_str(&caddy_alias(switches, "http://", "http"));
         }
         ProxyBackend::Nginx => {
             out.push_str(&format!(
-                "{}server {{\n    listen 80;\n    listen [::]:80;\n    server_name {};\n    client_max_body_size 100m;\n\n{}}}\n",
+                "{}server {{\n{}    server_name {};\n    client_max_body_size 100m;\n\n{}}}\n",
                 nginx_upstream(switches, upstream_port),
+                nginx_listen(switches, 80, false),
                 switches
                     .with_alias(&all)
                     .iter()
@@ -1478,6 +1531,25 @@ fn owns_port(backend: ProxyBackend, name: &str) -> bool {
     }
 }
 
+/// Whether a listener has its port on `address`: on that address itself,
+/// or on every address (`0.0.0.0`, `::`, `*`). On Linux a socket on `::`
+/// takes IPv4 too, so it counts for either. One whose address can't be
+/// read counts, to be safe. With no address set, every listener counts.
+fn listens_on(listener: &daemon_protocol::Listener, address: Option<IpAddr>) -> bool {
+    let Some(address) = address else {
+        return true;
+    };
+    match listener
+        .address
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        Ok(ip) => ip.is_unspecified() || ip.to_canonical() == address.to_canonical(),
+        Err(_) => true,
+    }
+}
+
 impl Proxy {
     pub fn for_backend(backend: ProxyBackend) -> Self {
         let (main_config, include_dir) = match backend {
@@ -1493,6 +1565,61 @@ impl Proxy {
             cert_root: LETSENCRYPT_LIVE.into(),
             sites_dir: SITES_DIR.into(),
             traffic_dir: TRAFFIC_LOG_DIR.into(),
+            address: None,
+        }
+    }
+
+    /// Keeps the sites this proxy writes to one address (`proxy_address`
+    /// in daemon.toml), or None for every address.
+    pub fn with_address(mut self, address: Option<IpAddr>) -> Self {
+        self.address = address.map(|a| a.to_canonical());
+        self
+    }
+
+    /// What proxy_address can't do for Apache and Traefik, which listen
+    /// where their own config says, and where to set it instead. None
+    /// when it applies (Caddy and nginx), when it isn't set, and for a
+    /// Traefik config ServerOS wrote with it.
+    pub fn address_note(&self) -> Option<String> {
+        let address = self.address?;
+        let [web, websecure] = [80, 443].map(|port| SocketAddr::new(address, port));
+        match self.backend {
+            ProxyBackend::Apache => Some(format!(
+                "proxy_address in daemon.toml ({address}) only applies to Caddy and nginx. Apache listens where {} says: to keep it to {address}, change its Listen lines there to Listen {web} and Listen {websecure}.",
+                self.main_config.with_file_name("ports.conf").display()
+            )),
+            ProxyBackend::Traefik => {
+                let config = std::fs::read_to_string(&self.main_config).unwrap_or_default();
+                (!traefik_listens_on(&config, address)).then(|| format!(
+                    "proxy_address in daemon.toml ({address}) only applies to Caddy and nginx. Traefik listens where the entryPoints in {} say: to keep it to {address}, set address = \"{web}\" for web and \"{websecure}\" for websecure there, then restart Traefik.",
+                    self.main_config.display()
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    async fn say_address_note(&self, progress: &Progress) {
+        if let Some(note) = self.address_note() {
+            progress.line(note).await;
+        }
+    }
+
+    /// Why Caddy or nginx couldn't listen on proxy_address: it isn't one
+    /// of this machine's addresses. None when it is, or isn't set, or the
+    /// proxy doesn't use it. A proxy that can't listen on one site's
+    /// address loads none of them, so this is asked before writing.
+    pub fn address_problem(&self) -> Option<String> {
+        let address = self.address?;
+        if !matches!(self.backend, ProxyBackend::Caddy | ProxyBackend::Nginx) {
+            return None;
+        }
+        match std::net::UdpSocket::bind(SocketAddr::new(address, 0)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => Some(format!(
+                "proxy_address in daemon.toml ({address}) isn't one of this machine's addresses, so {} can't listen on it",
+                self.backend.label()
+            )),
+            _ => None,
         }
     }
 
@@ -1562,15 +1689,21 @@ impl Proxy {
     /// Ports 80 and 443 already taken by something that is not `backend`
     /// and not `also` (the proxy a switch is moving off). ServerOS does
     /// not stop that program. No listener, or one whose process we cannot
-    /// name, is not a conflict. Without /proc there is nothing to check.
+    /// name, is not a conflict. With `address` (proxy_address), only a
+    /// listener on that address or on every address is: another program
+    /// may have the ports on the machine's other addresses. Without /proc
+    /// there is nothing to check.
     pub fn port_conflict(
         backend: ProxyBackend,
         also: ProxyBackend,
+        address: Option<IpAddr>,
         listeners: &[daemon_protocol::Listener],
     ) -> Option<String> {
+        let on = address.map(|a| format!(" on {a}")).unwrap_or_default();
         let mut held: Vec<String> = listeners
             .iter()
             .filter(|listener| listener.port == 80 || listener.port == 443)
+            .filter(|listener| listens_on(listener, address))
             .filter_map(|listener| {
                 let name = process_name(listener)?;
                 if owns_port(backend, name) || owns_port(also, name) {
@@ -1581,7 +1714,7 @@ impl Proxy {
                     .map(|pid| format!(" (pid {pid})"))
                     .unwrap_or_default();
                 Some(format!(
-                    "port {} is already used by {name}{pid}",
+                    "port {}{on} is already used by {name}{pid}",
                     listener.port
                 ))
             })
@@ -1609,11 +1742,14 @@ impl Proxy {
             return Ok(());
         }
         let (listeners, _) = daemon_inventory::listeners::discover(proc);
-        match Self::port_conflict(self.backend, also, &listeners) {
+        // Apache and Traefik too: they listen where their own config says,
+        // which address_note says to keep to the address.
+        match Self::port_conflict(self.backend, also, self.address, &listeners) {
             None => Ok(()),
-            Some(message) => Err(Failure::new("proxy", message).with_next_step(
-                "Choose None as the reverse proxy and point your tunnel or proxy at the app's port, or free ports 80 and 443.",
-            )),
+            Some(message) => Err(Failure::new("proxy", message).with_next_step(format!(
+                "Choose None as the reverse proxy and point your tunnel or proxy at the app's port, or free ports 80 and 443{}.",
+                self.address.map(|a| format!(" on {a}")).unwrap_or_default()
+            ))),
         }
     }
 
@@ -1843,7 +1979,8 @@ impl Proxy {
         let switches = self
             .switches(stem, &site.domains)
             .with_copies(stem, &site.copies, &site.remote)
-            .with_edge(site.edge, self.origin_dir(stem));
+            .with_edge(site.edge, self.origin_dir(stem))
+            .with_address(self.address);
         if !site.https && !plain_http {
             return render_http_only_with(self.backend, stem, &site.domains, site.port, &switches);
         }
@@ -2019,7 +2156,9 @@ impl Proxy {
 
         let fresh = match self.backend {
             ProxyBackend::Caddy => Some(fresh_caddyfile()),
-            ProxyBackend::Traefik if !self.main_config.exists() => Some(fresh_traefik_config()),
+            ProxyBackend::Traefik if !self.main_config.exists() => {
+                Some(fresh_traefik_config(self.address))
+            }
             _ => None,
         };
         if let Some(fresh) = fresh {
@@ -2181,7 +2320,7 @@ impl Proxy {
             )));
         }
 
-        std::fs::write(&self.main_config, fresh_traefik_config()).map_err(|e| {
+        std::fs::write(&self.main_config, fresh_traefik_config(self.address)).map_err(|e| {
             Failure::new(
                 "proxy",
                 format!("could not write {}: {e}", self.main_config.display()),
@@ -2270,6 +2409,7 @@ impl Proxy {
             .ok()
             .and_then(|text| read_site(self.backend, &text));
         let site = next_site(existing, domains, ports, https, remote)?;
+        self.say_address_note(progress).await;
         self.write_site(service, &site, cancel, progress).await
     }
 
@@ -2285,6 +2425,11 @@ impl Proxy {
     ) -> Result<PathBuf, Failure> {
         if self.backend == ProxyBackend::None {
             return Err(Self::none_configured());
+        }
+        if let Some(problem) = self.address_problem() {
+            return Err(Failure::new("proxy", problem).with_next_step(
+                "Set proxy_address in /etc/serveros/daemon.toml to one of the machine's addresses (`ip -brief address` lists them), or take it out to listen on every address, then `systemctl restart serverosd`.",
+            ));
         }
         let plain_http = self.plain_http();
         let stem = crate::git::sanitise(service);
@@ -2532,16 +2677,22 @@ impl Proxy {
     }
 
     /// Rewrites the site files ServerOS wrote that this daemon would now
-    /// write differently (after an update changed how sites look), and
-    /// reloads the proxy. Puts them back if the proxy won't take them.
-    /// Returns how many changed.
-    pub async fn refresh_sites(&self) -> usize {
+    /// write differently (after an update changed how sites look, or
+    /// proxy_address changed), and reloads the proxy. Puts them back if
+    /// the proxy won't take them, and says why. A proxy that isn't running
+    /// keeps the new files once they validate: it reads them when it
+    /// starts, and the old ones may be why it isn't running. Returns how
+    /// many changed.
+    pub async fn refresh_sites(&self) -> Result<usize, String> {
         if self.backend == ProxyBackend::None {
-            return 0;
+            return Ok(0);
         }
         let rewrites = self.rerendered(self.plain_http());
         if rewrites.is_empty() {
-            return 0;
+            return Ok(0);
+        }
+        if let Some(problem) = self.address_problem() {
+            return Err(format!("{problem}. Its sites were left as they are"));
         }
         if self.traffic_on() {
             let stems: Vec<String> = self.our_sites().into_iter().map(|(stem, _)| stem).collect();
@@ -2550,17 +2701,49 @@ impl Proxy {
         if self.uses_certbot() {
             let _ = self.ensure_import();
         }
-        for (path, _, after) in &rewrites {
-            let _ = std::fs::write(path, after);
-        }
-        if !quiet(self.validate_command()).await || !quiet(self.reload_command()).await {
+        let label = self.backend.label();
+        let put_back = || async {
             for (path, before, _) in &rewrites {
                 let _ = std::fs::write(path, before);
             }
             let _ = quiet(self.reload_command()).await;
-            return 0;
+        };
+        for (path, _, after) in &rewrites {
+            if let Err(e) = std::fs::write(path, after) {
+                put_back().await;
+                return Err(format!("could not write {}: {e}", path.display()));
+            }
         }
-        rewrites.len()
+        if !quiet(self.validate_command()).await {
+            put_back().await;
+            return Err(format!(
+                "{label}'s config check failed on the rewritten sites, so they're back as they were"
+            ));
+        }
+        if !quiet(self.reload_command()).await {
+            let unit = self.unit();
+            let stopped = match unit {
+                Some(unit) => !unit_active(unit).await,
+                None => false,
+            };
+            if !stopped {
+                put_back().await;
+                return Err(format!(
+                    "{label} wouldn't reload with the rewritten sites, so they're back as they were"
+                ));
+            }
+            // Nothing running to reload. One that failed (on the old files,
+            // say, after a restart) starts on the new ones; one stopped by
+            // hand stays stopped.
+            if let Some(unit) = unit {
+                if unit_failed(unit).await {
+                    let mut start = tokio::process::Command::new("systemctl");
+                    start.args(["start", unit]).kill_on_drop(true);
+                    let _ = quiet((start, Duration::from_secs(60))).await;
+                }
+            }
+        }
+        Ok(rewrites.len())
     }
 
     /// Tries again for nginx and Apache sites still without a certificate,
@@ -2735,6 +2918,7 @@ impl Proxy {
             cert_root: self.cert_root.clone(),
             sites_dir: self.sites_dir.clone(),
             traffic_dir: self.traffic_dir.clone(),
+            address: self.address,
             ..Proxy::for_backend(to)
         };
         let sites = self.our_sites();
@@ -2844,9 +3028,11 @@ impl Proxy {
         };
         tokio::time::sleep(SETTLE).await;
         let running = unit_active(unit).await;
+        // Sites kept to proxy_address don't listen on loopback.
+        let target = SocketAddr::new(self.address.unwrap_or(Ipv4Addr::LOCALHOST.into()), 80);
         let answering = tokio::time::timeout(
             Duration::from_secs(3),
-            tokio::net::TcpStream::connect("127.0.0.1:80"),
+            tokio::net::TcpStream::connect(target),
         )
         .await
         .is_ok_and(|connected| connected.is_ok());
@@ -3050,6 +3236,7 @@ impl Proxy {
                 origin_cert: edge.origin.is_some(),
             }),
         };
+        self.say_address_note(progress).await;
         match self.write_site(service, &site, cancel, progress).await {
             Ok(path) => {
                 if edge.origin.is_none() {
@@ -3534,6 +3721,17 @@ async fn unit_active(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether systemd says the unit failed (exited with an error, or wouldn't
+/// start), rather than being stopped.
+async fn unit_failed(unit: &str) -> bool {
+    tokio::process::Command::new("systemctl")
+        .args(["is-failed", "--quiet", unit])
+        .status()
+        .await
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 /// A system user's uid and gid, from /etc/passwd.
 /// Copies an edge site's certificate folder to where another proxy reads
 /// it; that proxy's `write_site` gives it to its own group.
@@ -3738,18 +3936,24 @@ mod tests {
             listener(443, "/usr/bin/docker-proxy"),
             listener(8050, "/usr/bin/docker-proxy"),
         ];
-        let conflict = Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Caddy, &docker)
-            .expect("docker holding 80 and 443");
+        let conflict =
+            Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Caddy, None, &docker)
+                .expect("docker holding 80 and 443");
         assert!(conflict.contains("docker-proxy"));
         assert!(conflict.contains("will not stop it"));
         assert!(!conflict.contains("8050"));
 
         let ours = vec![listener(80, "/usr/bin/caddy")];
-        assert!(Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Caddy, &ours).is_none());
-        // Moving off Caddy onto Traefik may stop Caddy. It may not stop docker.
-        assert!(Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Traefik, &ours).is_none());
         assert!(
-            Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Traefik, &docker).is_some()
+            Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Caddy, None, &ours).is_none()
+        );
+        // Moving off Caddy onto Traefik may stop Caddy. It may not stop docker.
+        assert!(
+            Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Traefik, None, &ours).is_none()
+        );
+        assert!(
+            Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Traefik, None, &docker)
+                .is_some()
         );
 
         let unnamed = daemon_protocol::Listener {
@@ -3758,7 +3962,8 @@ mod tests {
             ..listener(80, "/usr/bin/docker-proxy")
         };
         assert!(
-            Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Caddy, &[unnamed]).is_none()
+            Proxy::port_conflict(ProxyBackend::Caddy, ProxyBackend::Caddy, None, &[unnamed])
+                .is_none()
         );
     }
 
@@ -3898,7 +4103,7 @@ mod tests {
             "{}",
             refused.message
         );
-        assert_eq!(next.refresh_sites().await, 0);
+        assert_eq!(next.refresh_sites().await, Ok(0));
         assert_eq!(std::fs::read_to_string(&site).unwrap(), body);
 
         let mut said = String::new();
@@ -4036,6 +4241,7 @@ mod tests {
             cert_root: dir.join("live"),
             sites_dir: dir.join("sites"),
             traffic_dir: dir.join("traffic"),
+            address: None,
         };
 
         assert!(proxy.allows_on_demand("tenant-1.acme.io"));
@@ -4104,6 +4310,7 @@ mod tests {
             cert_root: dir.join("live"),
             sites_dir: dir.join("sites"),
             traffic_dir: dir.join("traffic"),
+            address: None,
         };
 
         assert!(!proxy.plain_http());
@@ -4136,6 +4343,7 @@ mod tests {
             cert_root: dir.join("live"),
             sites_dir: dir.join("sites"),
             traffic_dir: dir.join("traffic"),
+            address: None,
         };
         let (_tx, mut cancel) = watch::channel(false);
         let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
@@ -4235,6 +4443,7 @@ mod tests {
             cert_root: dir.join("live"),
             sites_dir: dir.join("sites"),
             traffic_dir: dir.join("traffic"),
+            address: None,
         }
     }
 
@@ -4406,10 +4615,11 @@ mod tests {
         let tunnel = render_traefik("shop", &["shop.example".into()], 3000, true).unwrap();
         assert!(!tunnel.contains("certResolver"));
         assert!(tunnel.contains("X-Forwarded-Proto = \"https\""));
-        assert!(fresh_traefik_config().contains(&format!("directory = \"{TRAEFIK_INCLUDE_DIR}\"")));
         assert!(
-            fresh_traefik_config().contains("[certificatesResolvers.serveros.acme.httpChallenge]")
+            fresh_traefik_config(None).contains(&format!("directory = \"{TRAEFIK_INCLUDE_DIR}\""))
         );
+        assert!(fresh_traefik_config(None)
+            .contains("[certificatesResolvers.serveros.acme.httpChallenge]"));
     }
 
     #[test]
@@ -4538,7 +4748,7 @@ mod tests {
         assert!(!ours.ensure_traefik_provider().unwrap());
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
-            fresh_traefik_config()
+            fresh_traefik_config(None)
         );
 
         std::fs::write(&config, "[providers.docker]\n").unwrap();
@@ -4966,15 +5176,25 @@ mod tests {
             ("switches", true, false, true, switches),
             ("maint", true, false, true, maintenance),
         ];
-        for backend in [
-            ProxyBackend::Caddy,
-            ProxyBackend::Nginx,
-            ProxyBackend::Apache,
-            ProxyBackend::Traefik,
+        // Caddy and nginx twice: on every address, and kept to 127.0.0.2
+        // (proxy_address), under `<proxy>-bound`. Linux has all of 127/8 on
+        // loopback, so the script can check nothing is left on 127.0.0.1.
+        let bound = Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        for (backend, address) in [
+            (ProxyBackend::Caddy, None),
+            (ProxyBackend::Nginx, None),
+            (ProxyBackend::Apache, None),
+            (ProxyBackend::Traefik, None),
+            (ProxyBackend::Caddy, bound),
+            (ProxyBackend::Nginx, bound),
         ] {
-            let dir = root.join(backend.label().to_lowercase());
+            let name = backend.label().to_lowercase();
+            let dir = root.join(match address {
+                Some(_) => format!("{name}-bound"),
+                None => name,
+            });
             let _ = std::fs::remove_dir_all(&dir);
-            let proxy = proxy_in(backend, &dir);
+            let proxy = proxy_in(backend, &dir).with_address(address);
             std::fs::create_dir_all(&proxy.include_dir).unwrap();
             std::fs::create_dir_all(&proxy.sites_dir).unwrap();
             std::fs::create_dir_all(&proxy.traffic_dir).unwrap();
@@ -5952,13 +6172,13 @@ mod tests {
             main_config: dir.join("traefik.toml"),
             ..proxy_in(ProxyBackend::Traefik, &dir)
         };
-        std::fs::write(&traefik.main_config, fresh_traefik_config()).unwrap();
+        std::fs::write(&traefik.main_config, fresh_traefik_config(None)).unwrap();
         traefik
             .set_traffic(true, &mut cancel, &progress)
             .await
             .unwrap();
         let config = std::fs::read_to_string(&traefik.main_config).unwrap();
-        assert!(config.starts_with(&fresh_traefik_config()));
+        assert!(config.starts_with(&fresh_traefik_config(None)));
         assert!(config.contains("[accessLog]"));
         assert!(traefik.traffic_dir.join(TRAEFIK_LOG).exists());
         traefik
@@ -5967,7 +6187,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(&traefik.main_config).unwrap(),
-            fresh_traefik_config()
+            fresh_traefik_config(None)
         );
 
         std::fs::write(
@@ -6008,7 +6228,7 @@ mod tests {
         std::fs::write(
             out.join("traefik-traffic.toml"),
             traffic::with_traefik_access_log(
-                &fresh_traefik_config(),
+                &fresh_traefik_config(None),
                 &Path::new(TRAFFIC_LOG_DIR).join(TRAEFIK_LOG),
                 true,
             )
@@ -6044,5 +6264,757 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    const V4: &str = "203.0.113.11";
+    const V6: &str = "2001:db8::11";
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// What a site's file says, rendered by a proxy whose sites listen on
+    /// `address`, in one mode, with these switches.
+    fn rendered_on(
+        backend: ProxyBackend,
+        address: Option<IpAddr>,
+        site: &Site,
+        (plain_http, cert): (bool, bool),
+        options: &SiteOptions,
+    ) -> String {
+        let dir = temp_dir(&format!("address-{}", backend.label()));
+        let proxy = proxy_in(backend, &dir).with_address(address);
+        site_options::save(&proxy.sites_dir, "shop", options).unwrap();
+        if cert {
+            std::fs::create_dir_all(proxy.cert_dir("shop")).unwrap();
+            std::fs::write(proxy.cert_dir("shop").join("fullchain.pem"), "x").unwrap();
+        }
+        let text = proxy.render_site("shop", site, plain_http).unwrap();
+        assert_eq!(read_site(backend, &text).as_ref(), Some(site), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+        text
+    }
+
+    /// Every kind of site, in every mode: (label, site, (tunnel, cert),
+    /// switches). Each has a wildcard name, so wildcard blocks are in all
+    /// but the ones a single certificate covers.
+    fn address_variants() -> Vec<(&'static str, Site, (bool, bool), SiteOptions)> {
+        let site = Site {
+            domains: vec!["acme.io".into(), "*.acme.io".into()],
+            port: 4123,
+            https: true,
+            copies: Vec::new(),
+            remote: Vec::new(),
+            edge: None,
+        };
+        let switches = SiteOptions {
+            maintenance: false,
+            ..all_switches()
+        };
+        let maintenance = SiteOptions {
+            maintenance: true,
+            ..Default::default()
+        };
+        let copies = Site {
+            copies: vec![4124, 4125],
+            remote: vec!["10.64.3.3:23104".into()],
+            ..site.clone()
+        };
+        let edge = Site {
+            port: NO_PORT,
+            remote: vec!["10.64.3.3:23104".into()],
+            edge: Some(EdgeSite { origin_cert: true }),
+            ..site.clone()
+        };
+        let http = Site {
+            https: false,
+            ..site.clone()
+        };
+        let none = SiteOptions::default();
+        let switches_edge = switches.clone();
+        vec![
+            (
+                "no certificate yet",
+                site.clone(),
+                (false, false),
+                none.clone(),
+            ),
+            (
+                "https after the certificate",
+                site.clone(),
+                (false, true),
+                none.clone(),
+            ),
+            ("behind a tunnel", site.clone(), (true, false), none.clone()),
+            ("https off", http.clone(), (false, false), none.clone()),
+            ("switches", site.clone(), (false, true), switches.clone()),
+            (
+                "switches behind a tunnel",
+                site.clone(),
+                (true, false),
+                switches.clone(),
+            ),
+            ("switches with https off", http, (false, false), switches),
+            ("maintenance", site.clone(), (false, true), maintenance),
+            ("copies", copies.clone(), (false, true), none.clone()),
+            (
+                "copies behind a tunnel",
+                copies,
+                (true, false),
+                none.clone(),
+            ),
+            (
+                "edge with the panel's certificate",
+                edge.clone(),
+                (false, false),
+                none,
+            ),
+            (
+                "edge with the panel's certificate and switches",
+                edge,
+                (false, false),
+                switches_edge,
+            ),
+        ]
+    }
+
+    /// The lines of a Caddy file that open a site block.
+    fn caddy_openers(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|l| !l.starts_with(char::is_whitespace) && !l.starts_with('#'))
+            .filter(|l| l.ends_with(" {"))
+            .collect()
+    }
+
+    #[test]
+    fn every_caddy_block_binds_to_the_address_and_nothing_else_changes() {
+        for address in [V4, V6] {
+            let bind = format!("\tbind {address}\n");
+            for (label, site, mode, options) in address_variants() {
+                let label = format!("{label} on {address}");
+                let all = rendered_on(ProxyBackend::Caddy, None, &site, mode, &options);
+                let one = rendered_on(
+                    ProxyBackend::Caddy,
+                    Some(ip(address)),
+                    &site,
+                    mode,
+                    &options,
+                );
+
+                // Every site block, the www alias's and the wildcard's too,
+                // opens with the bind, and nothing else has one.
+                let openers = caddy_openers(&one);
+                assert!(!openers.is_empty(), "{label}\n{one}");
+                for opener in &openers {
+                    assert!(
+                        one.contains(&format!("{opener}\n{bind}")),
+                        "{label}: {opener} has no bind\n{one}"
+                    );
+                }
+                assert_eq!(
+                    one.matches("\tbind ").count(),
+                    openers.len(),
+                    "{label}\n{one}"
+                );
+                assert!(!all.contains("bind"), "{label}\n{all}");
+                // Taken out again, the file is the one for every address.
+                assert_eq!(one.replace(&bind, ""), all, "{label}");
+            }
+        }
+
+        // IPv6 is written plain: Caddy puts the brackets on itself.
+        let (_, site, mode, options) = address_variants().remove(0);
+        let v6 = rendered_on(ProxyBackend::Caddy, Some(ip(V6)), &site, mode, &options);
+        assert!(
+            v6.contains("acme.io {\n\tbind 2001:db8::11\n\tencode zstd gzip\n"),
+            "{v6}"
+        );
+        assert!(
+            v6.contains("*.acme.io {\n\tbind 2001:db8::11\n\ttls {\n\t\ton_demand\n\t}\n"),
+            "{v6}"
+        );
+        assert!(!v6.contains('['), "{v6}");
+        let tunnel = rendered_on(
+            ProxyBackend::Caddy,
+            Some(ip(V4)),
+            &site,
+            (true, false),
+            &options,
+        );
+        assert!(
+            tunnel.contains("http://acme.io, http://*.acme.io {\n\tbind 203.0.113.11\n"),
+            "{tunnel}"
+        );
+    }
+
+    #[test]
+    fn a_wildcard_bound_to_the_address_still_gets_its_certificates() {
+        let dir = temp_dir("address-on-demand");
+        let proxy = proxy_in(ProxyBackend::Caddy, &dir).with_address(Some(ip(V4)));
+        std::fs::create_dir_all(&proxy.include_dir).unwrap();
+        let site = Site {
+            domains: vec!["acme.io".into(), "*.acme.io".into()],
+            port: 3000,
+            https: true,
+            copies: Vec::new(),
+            remote: Vec::new(),
+            edge: None,
+        };
+        std::fs::write(
+            proxy.site_file("shop"),
+            proxy.render_site("shop", &site, false).unwrap(),
+        )
+        .unwrap();
+        assert!(proxy.allows_on_demand("tenant-1.acme.io"));
+        assert!(!proxy.allows_on_demand("acme.io"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nginx_listens_on_the_address_alone_in_every_server_block() {
+        for (address, listen80, listen443) in [
+            (
+                V4,
+                "    listen 203.0.113.11:80;\n",
+                "    listen 203.0.113.11:443 ssl;\n",
+            ),
+            (
+                V6,
+                "    listen [2001:db8::11]:80;\n",
+                "    listen [2001:db8::11]:443 ssl;\n",
+            ),
+        ] {
+            for (label, site, mode, options) in address_variants() {
+                let label = format!("{label} on {address}");
+                let all = rendered_on(ProxyBackend::Nginx, None, &site, mode, &options);
+                let one = rendered_on(
+                    ProxyBackend::Nginx,
+                    Some(ip(address)),
+                    &site,
+                    mode,
+                    &options,
+                );
+
+                // One listen line a server block, on the address: no second
+                // line for IPv6, and nothing on every address.
+                let servers = one.matches("server {\n").count();
+                assert!(servers > 0, "{label}\n{one}");
+                let listens = one
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with("listen "))
+                    .count();
+                assert_eq!(listens, servers, "{label}\n{one}");
+                assert_eq!(
+                    one.matches(listen80).count() + one.matches(listen443).count(),
+                    servers,
+                    "{label}\n{one}"
+                );
+                for every in [
+                    "listen 80;",
+                    "listen [::]:80;",
+                    "listen 443 ssl;",
+                    "listen [::]:443 ssl;",
+                ] {
+                    assert!(!one.contains(every), "{label}: {every}\n{one}");
+                }
+                // A certificate it serves is on 443 at the address.
+                assert_eq!(
+                    one.contains(listen443),
+                    all.contains("listen 443 ssl;"),
+                    "{label}\n{one}"
+                );
+                // Put back, the file is the one for every address.
+                let back = one
+                    .replace(listen80, "    listen 80;\n    listen [::]:80;\n")
+                    .replace(listen443, "    listen 443 ssl;\n    listen [::]:443 ssl;\n");
+                assert_eq!(back, all, "{label}");
+            }
+        }
+
+        // Once certbot has the certificate, the site switches to HTTPS on
+        // the address: port 80 redirects, 443 serves it.
+        let (_, site, _, options) = address_variants().remove(0);
+        let https = rendered_on(
+            ProxyBackend::Nginx,
+            Some(ip(V4)),
+            &site,
+            (false, true),
+            &options,
+        );
+        let (redirect, rest) = https.split_once("\n\nserver {\n").unwrap();
+        assert!(
+            redirect.contains("    listen 203.0.113.11:80;\n    server_name acme.io;\n"),
+            "{https}"
+        );
+        assert!(
+            redirect.contains("return 301 https://$host$request_uri;"),
+            "{https}"
+        );
+        assert!(
+            rest.starts_with("    listen 203.0.113.11:443 ssl;\n    server_name acme.io;\n"),
+            "{https}"
+        );
+        let (_, wild) = https.split_once("# Wildcard subdomains").unwrap();
+        assert!(
+            wild.contains("    listen 203.0.113.11:80;\n    server_name *.acme.io;\n"),
+            "{https}"
+        );
+    }
+
+    #[test]
+    fn apache_and_traefik_sites_are_the_same_with_an_address() {
+        for backend in [ProxyBackend::Apache, ProxyBackend::Traefik] {
+            for (label, site, mode, options) in address_variants() {
+                let all = rendered_on(backend, None, &site, mode, &options);
+                let one = rendered_on(backend, Some(ip(V4)), &site, mode, &options);
+                assert_eq!(one, all, "{} {label}", backend.label());
+            }
+        }
+    }
+
+    /// The shared proxy lines of an nginx location, as sites have always
+    /// had them, to 127.0.0.1:3000.
+    const NGINX_PASS_3000: &str = "        proxy_pass http://127.0.0.1:3000;\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $serveros_connection_upgrade;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 300s;\n";
+
+    #[test]
+    fn without_an_address_sites_are_written_byte_for_byte_as_before() {
+        let domains: Vec<String> = vec!["acme.io".into(), "*.acme.io".into()];
+        let header = "# Managed by ServerOS. Edits here are overwritten on the next deploy.\n";
+
+        assert_eq!(
+            render(&domains, 3000, false).unwrap(),
+            format!("{header}# ServerOS site: port=3000 domains=acme.io,*.acme.io\nacme.io {{\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000\n}}\n\n*.acme.io {{\n\ttls {{\n\t\ton_demand\n\t}}\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000\n}}\n")
+        );
+        assert_eq!(
+            render(&domains, 3000, true).unwrap(),
+            format!("{header}# ServerOS site: port=3000 domains=acme.io,*.acme.io\n# Behind a tunnel: plain HTTP here, the tunnel's edge does HTTPS.\nhttp://acme.io, http://*.acme.io {{\n\tencode zstd gzip\n\treverse_proxy 127.0.0.1:3000 {{\n\t\theader_up X-Forwarded-Proto https\n\t}}\n}}\n")
+        );
+
+        let tls = PathBuf::from("/live/serveros-shop");
+        let acme = "    location ^~ /.well-known/acme-challenge/ {\n        root /var/lib/serveros-acme;\n        default_type text/plain;\n    }\n";
+        assert_eq!(
+            render_nginx(&domains, 3000, Some(&tls), false).unwrap(),
+            format!("{header}# ServerOS site: port=3000 domains=acme.io,*.acme.io\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name acme.io;\n\n{acme}    location / {{\n        return 301 https://$host$request_uri;\n    }}\n}}\n\nserver {{\n    listen 443 ssl;\n    listen [::]:443 ssl;\n    server_name acme.io;\n    ssl_certificate /live/serveros-shop/fullchain.pem;\n    ssl_certificate_key /live/serveros-shop/privkey.pem;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n\n# Wildcard subdomains: plain HTTP, certificates for them need Caddy.\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name *.acme.io;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n")
+        );
+        assert_eq!(
+            render_http_only(ProxyBackend::Nginx, "shop", &domains[..1], 3000).unwrap(),
+            format!("{header}# ServerOS site: port=3000 domains=acme.io https=off\n# Plain HTTP by choice: HTTPS is off for this site.\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name acme.io;\n    client_max_body_size 100m;\n\n    location / {{\n{NGINX_PASS_3000}    }}\n}}\n")
+        );
+
+        // And a proxy with no address writes what those always wrote.
+        let dir = temp_dir("address-none");
+        let caddy = proxy_in(ProxyBackend::Caddy, &dir);
+        let nginx = proxy_in(ProxyBackend::Nginx, &dir);
+        assert_eq!(caddy.address, None);
+        assert_eq!(Proxy::for_backend(ProxyBackend::Caddy).address, None);
+        let site = Site {
+            domains: domains.clone(),
+            port: 3000,
+            https: true,
+            copies: Vec::new(),
+            remote: Vec::new(),
+            edge: None,
+        };
+        assert_eq!(
+            caddy.render_site("shop", &site, false).unwrap(),
+            render(&domains, 3000, false).unwrap()
+        );
+        assert_eq!(
+            nginx.render_site("shop", &site, true).unwrap(),
+            render_nginx(&domains, 3000, None, true).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_address_rewrites_every_site_of_ours_and_only_those() {
+        for backend in [ProxyBackend::Caddy, ProxyBackend::Nginx] {
+            let label = backend.label();
+            let dir = temp_dir(&format!("address-change-{label}"));
+            let every = proxy_in(backend, &dir);
+            std::fs::create_dir_all(&every.include_dir).unwrap();
+            let sites = [
+                (
+                    "shop",
+                    vec!["acme.io".to_string(), "*.acme.io".to_string()],
+                    true,
+                ),
+                ("blog", vec!["blog.acme.io".to_string()], false),
+            ];
+            let mut before = Vec::new();
+            for (stem, domains, https) in &sites {
+                let site = Site {
+                    domains: domains.clone(),
+                    port: 4000,
+                    https: *https,
+                    copies: Vec::new(),
+                    remote: Vec::new(),
+                    edge: None,
+                };
+                let text = every.render_site(stem, &site, false).unwrap();
+                std::fs::write(every.site_file(stem), &text).unwrap();
+                before.push((every.site_file(stem), text));
+            }
+            let mine = every
+                .include_dir
+                .join(format!("mine.{}", every.extension()));
+            std::fs::write(&mine, "mine.io {\n\trespond hi\n}\n").unwrap();
+            assert!(every.rerendered(false).is_empty(), "{label}");
+
+            // Set: every site of ours, and nothing else, listens there.
+            for address in [V4, V6] {
+                let one = every.clone().with_address(Some(ip(address)));
+                let rewrites = one.rerendered(one.plain_http());
+                assert_eq!(rewrites.len(), sites.len(), "{label} {address}");
+                for (path, _, after) in &rewrites {
+                    assert!(after.contains(address), "{label}\n{after}");
+                    std::fs::write(path, after).unwrap();
+                }
+                assert!(one.rerendered(false).is_empty(), "{label} {address}");
+                assert_eq!(
+                    std::fs::read_to_string(&mine).unwrap(),
+                    "mine.io {\n\trespond hi\n}\n"
+                );
+            }
+
+            // Taken out: back on every address, byte for byte as before.
+            let rewrites = every.rerendered(false);
+            assert_eq!(rewrites.len(), sites.len(), "{label}");
+            for (path, _, after) in &rewrites {
+                std::fs::write(path, after).unwrap();
+            }
+            for (path, text) in &before {
+                assert_eq!(&std::fs::read_to_string(path).unwrap(), text, "{label}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_the_proxy_wont_take_leaves_the_old_files() {
+        let dir = temp_dir("address-refresh");
+        let every = proxy_in(ProxyBackend::Caddy, &dir);
+        std::fs::create_dir_all(&every.include_dir).unwrap();
+        let site = Site {
+            domains: vec!["acme.io".into()],
+            port: 4000,
+            https: true,
+            copies: Vec::new(),
+            remote: Vec::new(),
+            edge: None,
+        };
+        let text = every.render_site("shop", &site, false).unwrap();
+        std::fs::write(every.site_file("shop"), &text).unwrap();
+        assert_eq!(every.refresh_sites().await, Ok(0));
+
+        // On this machine, but no Caddy here takes the config: put back.
+        let here = every.clone().with_address(Some(ip("127.0.0.1")));
+        assert_eq!(here.address_problem(), None);
+        let failed = here.refresh_sites().await.unwrap_err();
+        assert!(failed.contains("back as they were"), "{failed}");
+        assert_eq!(
+            std::fs::read_to_string(every.site_file("shop")).unwrap(),
+            text
+        );
+
+        // Not an address of this machine (TEST-NET-1): nothing is written.
+        let elsewhere = every.clone().with_address(Some(ip("192.0.2.123")));
+        let refused = elsewhere.refresh_sites().await.unwrap_err();
+        assert!(
+            refused.contains("isn't one of this machine's addresses"),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(every.site_file("shop")).unwrap(),
+            text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_address_the_machine_doesnt_have_stops_a_publish_before_it_writes() {
+        let dir = temp_dir("address-elsewhere");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = test_progress();
+        for backend in [ProxyBackend::Caddy, ProxyBackend::Nginx] {
+            let proxy = proxy_in(backend, &dir).with_address(Some(ip("192.0.2.123")));
+            std::fs::create_dir_all(&proxy.include_dir).unwrap();
+            let problem = proxy.address_problem().unwrap();
+            assert!(problem.contains("192.0.2.123"), "{problem}");
+            let refused = proxy
+                .publish(
+                    "shop",
+                    &["acme.io".into()],
+                    &[4000],
+                    None,
+                    &mut cancel,
+                    &progress,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.message, problem);
+            assert!(
+                refused
+                    .next_step
+                    .as_deref()
+                    .unwrap()
+                    .contains("proxy_address"),
+                "{refused}"
+            );
+            assert!(!proxy.site_file("shop").exists());
+        }
+        // Apache and Traefik don't listen on it, so they aren't stopped.
+        for backend in [ProxyBackend::Apache, ProxyBackend::Traefik] {
+            let proxy = proxy_in(backend, &dir).with_address(Some(ip("192.0.2.123")));
+            assert_eq!(proxy.address_problem(), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apache_and_traefik_are_told_where_the_address_goes_instead() {
+        let dir = temp_dir("address-note");
+        let apache = proxy_in(ProxyBackend::Apache, &dir).with_address(Some(ip(V4)));
+        let note = apache.address_note().unwrap();
+        assert!(note.contains("only applies to Caddy and nginx"), "{note}");
+        assert!(
+            note.contains(&dir.join("ports.conf").display().to_string()),
+            "{note}"
+        );
+        assert!(
+            note.contains("Listen 203.0.113.11:80 and Listen 203.0.113.11:443"),
+            "{note}"
+        );
+        assert!(!note.contains('\u{2014}'), "{note}");
+        let v6 = proxy_in(ProxyBackend::Apache, &dir).with_address(Some(ip(V6)));
+        assert!(v6
+            .address_note()
+            .unwrap()
+            .contains("Listen [2001:db8::11]:80"));
+
+        // Traefik: told, unless its config is the one ServerOS wrote with
+        // the address.
+        let traefik = Proxy {
+            main_config: dir.join("traefik.toml"),
+            ..proxy_in(ProxyBackend::Traefik, &dir)
+        }
+        .with_address(Some(ip(V4)));
+        std::fs::write(&traefik.main_config, fresh_traefik_config(None)).unwrap();
+        let note = traefik.address_note().unwrap();
+        assert!(
+            note.contains("address = \"203.0.113.11:80\" for web"),
+            "{note}"
+        );
+        assert!(note.contains("restart Traefik"), "{note}");
+        std::fs::write(&traefik.main_config, fresh_traefik_config(traefik.address)).unwrap();
+        assert_eq!(traefik.address_note(), None);
+
+        // Nothing to say for Caddy and nginx, or with no address.
+        for backend in [ProxyBackend::Caddy, ProxyBackend::Nginx] {
+            assert_eq!(
+                proxy_in(backend, &dir)
+                    .with_address(Some(ip(V4)))
+                    .address_note(),
+                None
+            );
+        }
+        assert_eq!(proxy_in(ProxyBackend::Apache, &dir).address_note(), None);
+
+        // A publish says it before anything else. (The domain is one no
+        // proxy takes, so nothing is written or reloaded here.)
+        let (_tx, mut cancel) = watch::channel(false);
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let progress = Progress::new(uuid::Uuid::new_v4(), state, tx, vec![]);
+        let refused = apache
+            .publish(
+                "shop",
+                &["a b".into()],
+                &[4000],
+                None,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("not a valid domain"),
+            "{}",
+            refused.message
+        );
+        let mut said = String::new();
+        while let Ok(update) = rx.try_recv() {
+            for line in update.log {
+                said.push_str(&line);
+                said.push('\n');
+            }
+        }
+        assert!(said.contains("only applies to Caddy and nginx"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_traefik_serveros_installs_listens_on_the_address() {
+        let v4 = fresh_traefik_config(Some(ip(V4)));
+        assert!(
+            v4.contains("[entryPoints.web]\n  address = \"203.0.113.11:80\"\n"),
+            "{v4}"
+        );
+        assert!(
+            v4.contains("[entryPoints.websecure]\n  address = \"203.0.113.11:443\"\n"),
+            "{v4}"
+        );
+        assert!(traefik_listens_on(&v4, ip(V4)));
+        assert!(!traefik_listens_on(&v4, ip(V6)));
+        let v6 = fresh_traefik_config(Some(ip(V6)));
+        assert!(v6.contains("address = \"[2001:db8::11]:443\""), "{v6}");
+        let every = fresh_traefik_config(None);
+        assert!(every.contains("address = \":80\"") && every.contains("address = \":443\""));
+        assert!(!traefik_listens_on(&every, ip(V4)));
+        // Only the entry points change.
+        assert_eq!(v4.replace("203.0.113.11:", ":"), every,);
+
+        let dir = temp_dir("address-traefik");
+        let traefik = Proxy {
+            main_config: dir.join("traefik.toml"),
+            ..proxy_in(ProxyBackend::Traefik, &dir)
+        }
+        .with_address(Some(ip(V4)));
+        assert!(traefik.ensure_traefik_provider().unwrap());
+        assert_eq!(std::fs::read_to_string(&traefik.main_config).unwrap(), v4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn listener_at(address: &str, port: u16, exe: &str) -> daemon_protocol::Listener {
+        daemon_protocol::Listener {
+            address: address.into(),
+            ..listener(port, exe)
+        }
+    }
+
+    #[test]
+    fn with_an_address_only_listeners_there_or_everywhere_are_in_the_way() {
+        let docker = "/usr/bin/docker-proxy";
+        let conflict = |address: Option<&str>, listeners: &[daemon_protocol::Listener]| {
+            Proxy::port_conflict(
+                ProxyBackend::Caddy,
+                ProxyBackend::Caddy,
+                address.map(ip),
+                listeners,
+            )
+        };
+
+        // Another program on the machine's other addresses: in the way of
+        // sites on every address, not of sites on this one.
+        let elsewhere = [
+            listener_at("203.0.113.12", 80, docker),
+            listener_at("203.0.113.12", 443, docker),
+            listener_at("2001:db8::12", 443, docker),
+            listener_at("127.0.0.1", 80, docker),
+        ];
+        assert!(conflict(None, &elsewhere).is_some());
+        assert_eq!(conflict(Some(V4), &elsewhere), None);
+        assert_eq!(conflict(Some(V6), &elsewhere), None);
+
+        // On the address itself, or on every address (IPv4, IPv6, which
+        // takes IPv4 too on Linux, or `*`): in the way.
+        for (address, at) in [
+            (V4, "203.0.113.11"),
+            (V4, "0.0.0.0"),
+            (V4, "::"),
+            (V4, "[::]"),
+            (V4, "*"),
+            (V4, "::ffff:203.0.113.11"),
+            (V6, "2001:db8::11"),
+            (V6, "[2001:db8::11]"),
+            (V6, "::"),
+            (V6, "0.0.0.0"),
+        ] {
+            let held = conflict(Some(address), &[listener_at(at, 443, docker)])
+                .unwrap_or_else(|| panic!("{address}: {at} isn't in the way"));
+            assert!(
+                held.contains(&format!(
+                    "port 443 on {address} is already used by docker-proxy (pid 2482)"
+                )),
+                "{held}"
+            );
+        }
+        // An address it can't read counts, to be safe.
+        assert!(conflict(Some(V6), &[listener_at("fe80::1%eth0", 80, docker)]).is_some());
+
+        // The proxy itself, and other ports, still never are.
+        assert_eq!(
+            conflict(Some(V4), &[listener_at(V4, 80, "/usr/bin/caddy")]),
+            None
+        );
+        assert_eq!(conflict(Some(V4), &[listener_at(V4, 8080, docker)]), None);
+    }
+
+    #[test]
+    fn a_program_on_another_address_is_seen_from_proc_and_left_alone() {
+        let root = temp_dir("proc-address");
+        std::fs::create_dir_all(root.join("net")).unwrap();
+        // docker-proxy on 203.0.113.12:80 (little-endian hex, as /proc
+        // writes it, under its header line), then on 0.0.0.0:443 too.
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let on = |hex: &str, port: u16, inode: u64| {
+            format!(
+                "   0: {hex}:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {inode} 1 0000000000000000 100 0 0 10 0\n"
+            )
+        };
+        std::fs::write(
+            root.join("net/tcp"),
+            format!("{header}{}", on("0C7100CB", 80, 1001)),
+        )
+        .unwrap();
+        proc_listener(&root, 2482, "docker-proxy", &[(3, 1001), (4, 1002)]);
+
+        let every = proxy_in(ProxyBackend::Caddy, &root);
+        let one = every.clone().with_address(Some(ip(V4)));
+        assert!(every
+            .ports_available_at(&root, ProxyBackend::Caddy)
+            .is_err());
+        assert!(one.ports_available_at(&root, ProxyBackend::Caddy).is_ok());
+
+        std::fs::write(
+            root.join("net/tcp"),
+            format!(
+                "{header}{}{}",
+                on("0C7100CB", 80, 1001),
+                on("00000000", 443, 1002)
+            ),
+        )
+        .unwrap();
+        let blocked = one
+            .ports_available_at(&root, ProxyBackend::Caddy)
+            .unwrap_err();
+        assert!(
+            blocked
+                .message
+                .contains("port 443 on 203.0.113.11 is already used by docker-proxy"),
+            "{}",
+            blocked.message
+        );
+        assert!(!blocked.message.contains("port 80"), "{}", blocked.message);
+        assert!(
+            blocked
+                .next_step
+                .as_deref()
+                .unwrap()
+                .contains("free ports 80 and 443 on 203.0.113.11"),
+            "{blocked}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_ipv4_address_written_the_ipv6_way_is_the_ipv4_address() {
+        let dir = temp_dir("address-mapped");
+        let caddy = proxy_in(ProxyBackend::Caddy, &dir).with_address(Some(ip(V6)));
+        assert_eq!(caddy.address, Some(ip(V6)));
+        let mapped =
+            proxy_in(ProxyBackend::Caddy, &dir).with_address(Some(ip("::ffff:203.0.113.11")));
+        assert_eq!(mapped.address, Some(ip(V4)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

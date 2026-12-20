@@ -8,6 +8,8 @@
 # certificate whose copies are on other machines. Each proxy's own check
 # must pass, then the proxy is started and requests to both plain HTTP
 # sites must reach all three copies.
+# Caddy and nginx then load the same sites kept to one address
+# (proxy_address, 127.0.0.2), and nothing may answer on 127.0.0.1.
 #
 #   make proxy-configs
 #
@@ -72,16 +74,20 @@ for p in (4123, 4124, 4125): threading.Thread(target=serve, args=(p,), daemon=Tr
 threading.Event().wait()
 ' >/dev/null || exit 1
 
+# The address the proxy is asked on: 127.0.0.2 for the sites kept to one
+# address (proxy_address), 127.0.0.1 for the others.
+AT=127.0.0.1
+
 # The copies that answered 9 requests to a plain HTTP site.
 answered() { # host
     docker exec $B python3 -c '
 import sys, urllib.request
 seen = set()
 for _ in range(9):
-    r = urllib.request.Request("http://127.0.0.1/", headers={"Host": sys.argv[1]})
+    r = urllib.request.Request("http://" + sys.argv[2] + "/", headers={"Host": sys.argv[1]})
     seen.add(urllib.request.urlopen(r, timeout=5).read().decode())
 print(" ".join(sorted(seen)))
-' "$1"
+' "$1" "$AT"
 }
 all_answered() { # proxy
     local got host ok=0
@@ -106,15 +112,29 @@ serves_origin() { # proxy-dir names...
             got=$(docker exec $B python3 -c '
 import socket, ssl, sys
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 443), timeout=5), server_hostname=sys.argv[1])
+s = ctx.wrap_socket(socket.create_connection((sys.argv[2], 443), timeout=5), server_hostname=sys.argv[1])
 print(ssl.DER_cert_to_PEM_cert(s.getpeercert(True)), end="")
-' "$name" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)
+' "$name" "$AT" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)
             [ "$got" = "$want" ] && break
             sleep 1
         done
         if [ "$got" = "$want" ]; then say "  $name: the panel's certificate"; else say "  $name: another certificate (${got:-none})"; ok=1; fi
     done
     return $ok
+}
+# Whether nothing listens on 127.0.0.1, ports 80 and 443: for sites kept to
+# 127.0.0.2, the proxy must not have taken every address.
+leaves_loopback() {
+    docker exec $B python3 -c '
+import socket
+for port in (80, 443):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=3).close()
+    except ConnectionRefusedError:
+        continue
+    print("  something answers on 127.0.0.1:%d" % port)
+    raise SystemExit(1)
+'
 }
 run() { # name image args...
     local name=$1 image=$2; shift 2
@@ -197,6 +217,40 @@ result "Traefik loads every router and service" "${PIPESTATUS[0]}"
 # Certificate errors are expected: there's no ACME server here.
 docker logs pc-traefik 2>&1 | grep -i "level=error\|ERR" | grep -viE "acme|certificate|resolver" | head
 docker rm -f pc-traefik >/dev/null
+
+say ""
+say "== nginx ($NGINX_IMAGE), kept to 127.0.0.2"
+AT=127.0.0.2
+cat >"$OUT/nginx-bound/load.conf" <<EOF
+include $OUT/nginx-bound/serveros.d/*.conf;
+EOF
+run pc-nginx $NGINX_IMAGE sh -c "mkdir -p /var/lib/serveros-acme && cp $OUT/nginx-bound/load.conf /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"
+sleep 1
+docker exec pc-nginx nginx -t 2>&1 | tee "$OUT/nginx-bound.out"
+result "nginx -t, on one address" "${PIPESTATUS[0]}"
+all_answered nginx; result "nginx on 127.0.0.2 shares requests between the copies" $?
+serves_origin nginx-bound edgeorigin.acme.test; result "nginx on 127.0.0.2 serves the edge site with the panel's certificate" $?
+leaves_loopback; result "nginx leaves ports 80 and 443 on 127.0.0.1 alone" $?
+docker logs pc-nginx 2>&1 | grep -iE "emerg|error" | head
+docker rm -f pc-nginx >/dev/null
+
+say ""
+say "== Caddy ($CADDY_IMAGE), kept to 127.0.0.2"
+cat >"$OUT/caddy-bound/Caddyfile" <<EOF
+{
+	local_certs
+	skip_install_trust
+}
+import $OUT/caddy-bound/serveros.d/*.caddy
+EOF
+run pc-caddy $CADDY_IMAGE caddy run --config "$OUT/caddy-bound/Caddyfile" --adapter caddyfile
+docker exec pc-caddy caddy validate --config "$OUT/caddy-bound/Caddyfile" --adapter caddyfile 2>&1 | tail -3 | tee "$OUT/caddy-bound.out"
+result "caddy validate, on one address" "${PIPESTATUS[0]}"
+all_answered Caddy; result "Caddy on 127.0.0.2 shares requests between the copies" $?
+serves_origin caddy-bound edgeorigin.acme.test a.edgeorigin.acme.test; result "Caddy on 127.0.0.2 serves the edge site with the panel's certificate" $?
+leaves_loopback; result "Caddy leaves ports 80 and 443 on 127.0.0.1 alone" $?
+docker rm -f pc-caddy >/dev/null
+AT=127.0.0.1
 
 say ""
 if [ $failed = 0 ]; then say "every proxy loaded the scaled sites"; else say "a proxy failed"; fi

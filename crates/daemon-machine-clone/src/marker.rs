@@ -148,8 +148,10 @@ pub fn import_state(
 
 /// This machine's daemon.toml with the source's settings: everything but
 /// the daemon's identity (`version`, `[panel]`, `[machine]`), which stays
-/// this machine's. A source whose settings this daemon can't read (a newer
-/// one's) gives only its integrations and file roots.
+/// this machine's, and so does `integrations.proxy_address`: the source's
+/// would be an address only the source has. A source whose settings this
+/// daemon can't read (a newer one's) gives only its integrations and file
+/// roots.
 pub fn merge_config(this: &str, source: &str) -> Result<String, String> {
     let this: toml::Table = this
         .parse()
@@ -179,7 +181,13 @@ pub fn merge_config(this: &str, source: &str) -> Result<String, String> {
         config.validate().map_err(|e| e.to_string())?;
         Ok(config)
     };
-    let config = read(whole).or_else(|_| read(partial))?;
+    let mut config = read(whole).or_else(|_| read(partial))?;
+    config.integrations.proxy_address = this
+        .get("integrations")
+        .and_then(|integrations| integrations.get("proxy_address"))
+        .and_then(toml::Value::as_str)
+        .and_then(|address| address.parse::<std::net::IpAddr>().ok())
+        .filter(|address| !address.to_canonical().is_unspecified());
     toml::to_string_pretty(&config).map_err(|e| e.to_string())
 }
 
@@ -303,5 +311,36 @@ mod tests {
         assert!(merged.logs.enabled);
 
         assert!(merge_config(THIS, "not = [toml").is_err());
+    }
+
+    #[test]
+    fn the_address_sites_listen_on_stays_this_machine_s() {
+        let source = SOURCE.replace(
+            "firewall = \"nftables\"\n",
+            "firewall = \"nftables\"\nproxy_address = \"203.0.113.11\"\n",
+        );
+        // The copy's address is the copy's: this machine has none set.
+        let merged: Config = toml::from_str(&merge_config(THIS, &source).unwrap()).unwrap();
+        assert_eq!(merged.integrations.proxy_address, None);
+        assert_eq!(
+            merged.integrations.proxy,
+            daemon_core::config::ProxyBackend::Nginx
+        );
+
+        // This machine's own is kept, whether the copy has one or not.
+        let this = format!(
+            "{THIS}\n[integrations]\nproxy = \"caddy\"\nproxy_address = \"2001:db8::12\"\n"
+        );
+        for source in [source.as_str(), SOURCE] {
+            let merged: Config = toml::from_str(&merge_config(&this, source).unwrap()).unwrap();
+            assert_eq!(
+                merged.integrations.proxy_address,
+                Some("2001:db8::12".parse().unwrap())
+            );
+            assert_eq!(
+                merged.integrations.proxy,
+                daemon_core::config::ProxyBackend::Nginx
+            );
+        }
     }
 }

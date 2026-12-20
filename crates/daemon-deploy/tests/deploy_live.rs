@@ -451,6 +451,7 @@ async fn a_deploy_with_no_domains_takes_its_old_site_off_on_a_real_docker() {
         cert_root: dir.path().join("live"),
         sites_dir: dir.path().join("sites"),
         traffic_dir: dir.path().join("traffic"),
+        address: None,
     };
     std::fs::create_dir_all(&proxy.include_dir).unwrap();
     let site = proxy.site_file(&service);
