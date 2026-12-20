@@ -990,11 +990,19 @@ pub enum Job {
         /// taken last, and the backup just sent is never removed. Without
         /// it (older panels) nothing there is listed or removed.
         ///
+        /// The last good backup there is never removed, so one more than the
+        /// number can be kept: the newest that passed its check; until one
+        /// has, the newest from before checks; failing that, the newest that
+        /// couldn't be checked. Never one that failed its check, and never a
+        /// pre-restore or pre-deploy snapshot: the same rule as on the
+        /// machine (#80).
+        ///
         /// The result then has `removed_at_destination`, the snapshots
-        /// removed, oldest first; and `destination_prune_failed`, why, when
-        /// removing failed, stopped for the time limit, or was never tried (a
-        /// number out of range, an SFTP destination). Removing never fails
-        /// the backup.
+        /// removed, oldest first; `kept_last_good_at_destination`, the id of
+        /// the last good backup there, when it was kept beyond the number;
+        /// and `destination_prune_failed`, why, when removing failed, stopped
+        /// for the time limit, or was never tried (a number out of range, an
+        /// SFTP destination). Removing never fails the backup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination_keep: Option<usize>,
     },

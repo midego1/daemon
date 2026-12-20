@@ -8,6 +8,9 @@
 //! only the files the manifest lists go, and then the manifest. Everything
 //! is listed and read first, and the whole set decided, before anything is
 //! deleted; when listing or reading fails, nothing is.
+//!
+//! The last good backup there (#69) is never removed, however many newer
+//! ones failed their check: it stays as one more than the number.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -15,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use daemon_capability::uploads::{folder, is_file_name, is_snapshot_id};
+use serde::Deserialize;
 use tokio::time::Instant;
 
 use crate::remote::{list_all, S3Store};
@@ -26,6 +30,12 @@ pub const MIN_KEEP: usize = 2;
 
 /// The most.
 pub const MAX_KEEP: usize = 90;
+
+/// The reason a restore's snapshot of what was there before is taken with.
+/// It may hold the broken data the restore was meant to fix, so it's never
+/// the last good backup. The same as `crate::PRE_RESTORE` in the backup
+/// check (#80), which this is to become once that's in.
+const PRE_RESTORE: &str = "pre-restore";
 
 /// The longest one request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -109,6 +119,8 @@ pub struct Pruned {
     pub removed: Vec<String>,
     /// Why the pass stopped before it was done, or never started.
     pub failed: Option<String>,
+    /// The last good backup there, when it was kept beyond the number.
+    pub kept_last_good: Option<String>,
 }
 
 /// A snapshot folder of this machine's, with its manifest.
@@ -119,6 +131,41 @@ struct Own {
     /// Whether every file its manifest lists is there. One a pass that was
     /// cut short left isn't a backup to count as kept.
     whole: bool,
+    /// What its check found, as its manifest says.
+    checked: Check,
+}
+
+/// A backup's check, as the manifest it was uploaded with records it: the
+/// backup check's (#80) `checked`, `passed`, `failed` or `not_checked`, and
+/// none from before checks. Read from the manifest on its own, as
+/// [`Manifest`] has no field for it until that's in; then it's
+/// `manifest.checked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Passed,
+    /// Failed its check, or says something this daemon doesn't know: never
+    /// the last good one.
+    Failed,
+    /// Its check was cut off or couldn't run. Says nothing against it.
+    NotChecked,
+    /// Uploaded before backups were checked.
+    BeforeChecks,
+}
+
+impl Check {
+    fn of(manifest: &[u8]) -> Check {
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default)]
+            checked: Option<String>,
+        }
+        match serde_json::from_slice::<Fields>(manifest).map(|f| f.checked) {
+            Ok(None) => Check::BeforeChecks,
+            Ok(Some(c)) if c == "passed" => Check::Passed,
+            Ok(Some(c)) if c == "not_checked" => Check::NotChecked,
+            _ => Check::Failed,
+        }
+    }
 }
 
 /// Runs a pass: lists, reads every manifest, decides, then removes the
@@ -130,7 +177,7 @@ pub async fn prune<S: Store + Sync, L: Ledger + Sync>(
     pass: &Pass<'_>,
 ) -> Pruned {
     let mut pruned = Pruned::default();
-    if let Err(why) = remove(store, ledger, pass, &mut pruned.removed).await {
+    if let Err(why) = remove(store, ledger, pass, &mut pruned).await {
         pruned.failed = Some(why);
     }
     pruned
@@ -140,9 +187,11 @@ async fn remove<S: Store + Sync, L: Ledger + Sync>(
     store: &S,
     ledger: &L,
     pass: &Pass<'_>,
-    removed: &mut Vec<String>,
+    pruned: &mut Pruned,
 ) -> Result<(), String> {
-    for own in plan(store, pass).await? {
+    let (beyond, kept_last_good) = plan(store, pass).await?;
+    pruned.kept_last_good = kept_last_good;
+    for own in beyond {
         for key in &own.keys {
             let timeout = go_on(pass)?;
             let entry = ledger.before(key)?;
@@ -151,14 +200,18 @@ async fn remove<S: Store + Sync, L: Ledger + Sync>(
             // Cut off by the time limit, it says so.
             result.map_err(|why| go_on(pass).err().unwrap_or(format!("{key}: {why}")))?;
         }
-        removed.push(own.manifest.id);
+        pruned.removed.push(own.manifest.id);
     }
     Ok(())
 }
 
-/// This machine's snapshots of the service to remove, oldest first. Fails
-/// if anything that decides it can't be listed or read.
-async fn plan<S: Store + Sync>(store: &S, pass: &Pass<'_>) -> Result<Vec<Own>, String> {
+/// This machine's snapshots of the service to remove, oldest first, and the
+/// last good one when it's kept beyond the number. Fails if anything that
+/// decides it can't be listed or read.
+async fn plan<S: Store + Sync>(
+    store: &S,
+    pass: &Pass<'_>,
+) -> Result<(Vec<Own>, Option<String>), String> {
     let folder = format!("{}/", folder(pass.prefix, pass.service));
     // Each page gets at most a request's time; the whole listing, the time
     // left before the pass must stop.
@@ -199,6 +252,7 @@ async fn plan<S: Store + Sync>(store: &S, pass: &Pass<'_>) -> Result<Vec<Own>, S
         let Ok(manifest) = serde_json::from_slice::<Manifest>(&body) else {
             continue;
         };
+        let checked = Check::of(&body);
         // Pre-deploy snapshots are kept apart on the machine, and here too.
         let ours = manifest.id == *id
             && manifest.service == pass.service
@@ -223,6 +277,7 @@ async fn plan<S: Store + Sync>(store: &S, pass: &Pass<'_>) -> Result<Vec<Own>, S
             manifest,
             keys,
             whole,
+            checked,
         });
     }
 
@@ -231,29 +286,50 @@ async fn plan<S: Store + Sync>(store: &S, pass: &Pass<'_>) -> Result<Vec<Own>, S
 
 /// Of this machine's snapshots, those beyond the newest `keep` whole ones
 /// by when they were taken, oldest first. A partial one goes only when it's
-/// older than every one kept. The one just sent and `also_keep` stay.
-///
-/// Every manifest is here, so this is where the newest backup that passed
-/// its check (#69) is to stay too: added to `stays` by its id.
-fn beyond_kept(mut own: Vec<Own>, pass: &Pass<'_>) -> Vec<Own> {
+/// older than every one kept. The one just sent and `also_keep` stay, and
+/// so does the last good one, from [`last_good`]: when that's beyond the
+/// number, its id is returned beside what to remove.
+fn beyond_kept(mut own: Vec<Own>, pass: &Pass<'_>) -> (Vec<Own>, Option<String>) {
     own.sort_by(|a, b| taken_order(&b.manifest).cmp(&taken_order(&a.manifest)));
     // The caller checks the range; never fewer than the newest two, whatever.
     let keep = pass.keep.max(MIN_KEEP);
+    let good = last_good(&own).map(str::to_string);
     let mut newer_whole = 0;
     let mut remove = Vec::new();
+    let mut kept_good = None;
     for snapshot in own {
-        let stays = newer_whole < keep
-            || snapshot.manifest.id == pass.sent
-            || pass.also_keep.contains(&snapshot.manifest.id);
+        let id = &snapshot.manifest.id;
+        let stays = newer_whole < keep || id == pass.sent || pass.also_keep.contains(id);
+        let is_good = good.as_ref() == Some(id);
+        if is_good && !stays {
+            kept_good = Some(id.clone());
+        }
         if snapshot.whole {
             newer_whole += 1;
         }
-        if !stays {
+        if !stays && !is_good {
             remove.push(snapshot);
         }
     }
     remove.reverse();
-    remove
+    (remove, kept_good)
+}
+
+/// The last good backup of `own`, newest first, as on the machine (the
+/// backup check's `retention::last_good`, #80): the newest that passed its
+/// check; until one has, the newest from before checks; failing that, the
+/// newest that couldn't be checked, as a check that ran out of time says
+/// nothing against it. Never one that failed its check, a pre-restore
+/// snapshot, or one a pass cut short. Pre-deploy snapshots aren't in `own`.
+fn last_good(own: &[Own]) -> Option<&str> {
+    let backups = || {
+        own.iter()
+            .filter(|o| o.whole && o.manifest.reason != PRE_RESTORE)
+    };
+    [Check::Passed, Check::BeforeChecks, Check::NotChecked]
+        .into_iter()
+        .find_map(|wanted| backups().find(|o| o.checked == wanted))
+        .map(|o| o.manifest.id.as_str())
 }
 
 /// How long the next request may take, or why the pass stops before it:
@@ -459,6 +535,18 @@ mod tests {
 
         fn ours(&self, id: &str) {
             self.backup(FOLDER, Some("m1"), "postgres", id);
+        }
+
+        /// One of ours whose manifest records its check, as `backup_to`
+        /// uploads it once backups are checked (#80): `passed`, `failed` or
+        /// `not_checked`.
+        fn checked(&self, id: &str, checked: &str) {
+            self.ours(id);
+            let key = format!("{FOLDER}/{id}/manifest.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&self.objects.lock().unwrap()[&key]).unwrap();
+            manifest["checked"] = checked.into();
+            self.put(&key, serde_json::to_vec(&manifest).unwrap());
         }
 
         fn keys(&self) -> Vec<String> {
@@ -874,6 +962,134 @@ mod tests {
 
         // 300 and 100 are the two whole ones kept; 200 is newer than 100.
         assert!(pruned.removed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_backups_in_a_row_never_push_out_the_last_good_one() {
+        let s3 = FakeS3::default();
+        s3.checked("100-scheduled", "passed");
+        s3.checked("200-scheduled", "passed");
+        for id in ["300-scheduled", "400-scheduled", "500-scheduled"] {
+            s3.checked(id, "failed");
+        }
+
+        let pruned = prune(&s3, &Lines::default(), &pass("500-scheduled", 2)).await;
+
+        // 500 and 400 are the newest two; 200 stays as one more, 100 and
+        // 300 go.
+        assert_eq!(pruned.removed, ["100-scheduled", "300-scheduled"]);
+        assert_eq!(pruned.kept_last_good.as_deref(), Some("200-scheduled"));
+        assert_eq!(pruned.failed, None);
+
+        // However many more fail, 200 stays, and only ever one more.
+        for id in ["600-scheduled", "700-scheduled"] {
+            s3.checked(id, "failed");
+            let pruned = prune(&s3, &Lines::default(), &pass(id, 2)).await;
+            assert_eq!(pruned.removed.len(), 1, "{id}");
+            assert_eq!(pruned.kept_last_good.as_deref(), Some("200-scheduled"));
+        }
+        let left: BTreeSet<String> = s3
+            .keys()
+            .iter()
+            .map(|k| k.split('/').nth(3).unwrap().to_string())
+            .collect();
+        assert_eq!(
+            left,
+            BTreeSet::from(["200-scheduled", "600-scheduled", "700-scheduled"].map(String::from))
+        );
+
+        // Once a newer one passes, it's the last good one, and 200 goes.
+        s3.checked("800-scheduled", "passed");
+        let pruned = prune(&s3, &Lines::default(), &pass("800-scheduled", 2)).await;
+        assert_eq!(pruned.removed, ["200-scheduled", "600-scheduled"]);
+        assert_eq!(pruned.kept_last_good, None);
+    }
+
+    #[tokio::test]
+    async fn the_last_good_one_is_found_as_on_the_machine() {
+        // None passed: the newest from before checks stands in, ahead of
+        // one whose check couldn't run.
+        let s3 = FakeS3::default();
+        s3.ours("100-scheduled");
+        s3.checked("200-scheduled", "not_checked");
+        s3.checked("300-scheduled", "failed");
+        s3.checked("400-scheduled", "failed");
+        let pruned = prune(&s3, &Lines::default(), &pass("400-scheduled", 2)).await;
+        assert_eq!(pruned.removed, ["200-scheduled"]);
+        assert_eq!(pruned.kept_last_good.as_deref(), Some("100-scheduled"));
+
+        // Nor one from before checks: the newest that couldn't be checked.
+        let s3 = FakeS3::default();
+        s3.checked("100-scheduled", "not_checked");
+        s3.checked("200-scheduled", "not_checked");
+        s3.checked("300-scheduled", "failed");
+        s3.checked("400-scheduled", "failed");
+        let pruned = prune(&s3, &Lines::default(), &pass("400-scheduled", 2)).await;
+        assert_eq!(pruned.removed, ["100-scheduled"]);
+        assert_eq!(pruned.kept_last_good.as_deref(), Some("200-scheduled"));
+
+        // Only failed ones, or a check this daemon doesn't know: none
+        // stands in, and the newest two are kept.
+        let s3 = FakeS3::default();
+        for id in ["100-scheduled", "200-scheduled", "300-scheduled"] {
+            s3.checked(id, "failed");
+        }
+        s3.checked("50-scheduled", "something-new");
+        let pruned = prune(&s3, &Lines::default(), &pass("300-scheduled", 2)).await;
+        assert_eq!(pruned.removed, ["50-scheduled", "100-scheduled"]);
+        assert_eq!(pruned.kept_last_good, None);
+
+        // Never a pre-restore snapshot, even marked as passed, nor one a
+        // pass cut short.
+        let s3 = FakeS3::default();
+        s3.checked("100-scheduled", "passed");
+        s3.checked("200-prerestore", "passed");
+        let key = "acme/web-1/postgres/200-prerestore/manifest.json";
+        let mut pre_restore: serde_json::Value =
+            serde_json::from_slice(&s3.get(key, REQUEST_TIMEOUT).await.unwrap()).unwrap();
+        pre_restore["reason"] = PRE_RESTORE.into();
+        s3.put(key, serde_json::to_vec(&pre_restore).unwrap());
+        s3.checked("150-scheduled", "passed");
+        s3.objects
+            .lock()
+            .unwrap()
+            .remove("acme/web-1/postgres/150-scheduled/postgres.sql");
+        s3.checked("300-scheduled", "failed");
+        s3.checked("400-scheduled", "failed");
+        let pruned = prune(&s3, &Lines::default(), &pass("400-scheduled", 2)).await;
+        assert_eq!(pruned.kept_last_good.as_deref(), Some("100-scheduled"));
+        assert_eq!(pruned.removed, ["150-scheduled", "200-prerestore"]);
+    }
+
+    #[tokio::test]
+    async fn no_backups_there_leave_nothing_to_remove() {
+        let s3 = FakeS3::default();
+
+        let pruned = prune(&s3, &Lines::default(), &pass("100-scheduled", 2)).await;
+
+        assert_eq!(pruned, Pruned::default());
+        assert!(s3.deletes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_single_backup_there_is_never_removed() {
+        for checked in [None, Some("passed"), Some("failed"), Some("not_checked")] {
+            let s3 = FakeS3::default();
+            match checked {
+                Some(checked) => s3.checked("100-scheduled", checked),
+                None => s3.ours("100-scheduled"),
+            }
+
+            // Whether it's the one just sent or not, and whatever the
+            // number: never fewer than two are kept.
+            for sent in ["100-scheduled", "200-scheduled"] {
+                let mut one = pass(sent, 2);
+                one.keep = 0;
+                let pruned = prune(&s3, &Lines::default(), &one).await;
+                assert_eq!(pruned, Pruned::default(), "{checked:?} {sent}");
+            }
+            assert!(s3.deletes().is_empty());
+        }
     }
 
     #[tokio::test]

@@ -243,6 +243,12 @@ fn report_pruned(result: &mut Value, pruned: Pruned) -> String {
         pruned.removed.len()
     );
     result["removed_at_destination"] = json!(pruned.removed);
+    if let Some(good) = pruned.kept_last_good {
+        line.push_str(&format!(
+            "; kept {good}, the last good one, beyond the number"
+        ));
+        result["kept_last_good_at_destination"] = json!(good);
+    }
     if let Some(why) = pruned.failed {
         line.push_str(&format!("; stopped: {why}"));
         result["destination_prune_failed"] = json!(why);
@@ -266,8 +272,8 @@ async fn prune_destination(
     let keep = keep?;
     let failed = |why: &str| {
         Some(Pruned {
-            removed: Vec::new(),
             failed: Some(why.to_string()),
+            ..Pruned::default()
         })
     };
     if !(destination::MIN_KEEP..=destination::MAX_KEEP).contains(&keep.keep) {
@@ -1895,6 +1901,7 @@ mod tests {
             Pruned {
                 removed: vec!["100-scheduled".into(), "200-scheduled".into()],
                 failed: None,
+                kept_last_good: None,
             },
         );
         assert_eq!(line, "removed 2 older backups at the destination");
@@ -1903,6 +1910,23 @@ mod tests {
             json!(["100-scheduled", "200-scheduled"])
         );
         assert!(result.get("destination_prune_failed").is_none());
+        assert!(result.get("kept_last_good_at_destination").is_none());
+
+        let mut result = json!({"snapshot": "500-scheduled"});
+        let line = report_pruned(
+            &mut result,
+            Pruned {
+                removed: vec!["100-scheduled".into()],
+                failed: None,
+                kept_last_good: Some("200-scheduled".into()),
+            },
+        );
+        assert_eq!(
+            line,
+            "removed 1 older backups at the destination; \
+             kept 200-scheduled, the last good one, beyond the number"
+        );
+        assert_eq!(result["kept_last_good_at_destination"], "200-scheduled");
 
         let mut result = json!({"snapshot": "300-scheduled"});
         report_pruned(
@@ -1910,6 +1934,7 @@ mod tests {
             Pruned {
                 removed: vec![],
                 failed: Some("storage answered HTTP 403: AccessDenied".into()),
+                kept_last_good: None,
             },
         );
         assert_eq!(result["removed_at_destination"], json!([]));
