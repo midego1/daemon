@@ -126,6 +126,7 @@ pub async fn take_local(
         service,
         strategy,
         reason,
+        false,
         deadline,
         cancel,
         progress,
@@ -142,11 +143,15 @@ pub async fn take_local(
 /// counts, and older ones are pruned, once the returned [`Uploading`] is
 /// finished. A check that doesn't pass doesn't fail the job: the backup is
 /// still kept and sent, and the newest that passed is never pruned for it.
+/// Without an `upload` to follow, it's a local backup, and its check gets
+/// nearly all the time left.
+#[allow(clippy::too_many_arguments)]
 async fn take_and_check(
     snapshotter: &Snapshotter,
     service: &ManagedService,
     strategy: &Strategy,
     reason: &str,
+    upload: bool,
     deadline: Instant,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     progress: &daemon_jobs::Progress,
@@ -156,9 +161,12 @@ async fn take_and_check(
         .last()
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
-    let (mut manifest, uploading) = snapshotter
+    let (mut manifest, mut uploading) = snapshotter
         .take_for_upload(service, strategy, reason, estimate, cancel, progress)
         .await?;
+    if !upload {
+        uploading = uploading.kept_here();
+    }
     let verified = uploading
         .check(&mut manifest, deadline, cancel, progress)
         .await?;
@@ -216,6 +224,7 @@ pub async fn backup_to(
         service,
         &strategy,
         reason,
+        true,
         deadline,
         &mut cancel,
         &ctx.progress,
