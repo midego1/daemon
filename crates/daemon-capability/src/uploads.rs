@@ -59,12 +59,15 @@ pub fn is_file_name(name: &str) -> bool {
 
 /// Whether `key` is a file in one of `service`'s snapshot folders under
 /// exactly `prefix`: never another service's folder, another prefix, a
-/// folder inside a snapshot, or a path through `.` or `..`.
+/// folder inside a snapshot, or a path through `.` or `..`. It checks this
+/// on its own, whatever its caller checked first.
 pub fn is_backup_of(prefix: &str, service: &str, key: &str) -> bool {
-    let plain_prefix = prefix.split('/').all(|part| part != "." && part != "..")
-        && !prefix.chars().any(char::is_control);
     let folder = folder(prefix, service);
-    if !plain_prefix || folder == "." || folder.ends_with("/.") || folder.ends_with("/..") {
+    // The prefix's parts and the service's, as they're put together: not
+    // one of them may be `.` or `..`, wherever it is.
+    let plain = folder.split('/').all(|part| part != "." && part != "..")
+        && !folder.chars().any(char::is_control);
+    if !plain {
         return false;
     }
     let Some(rest) = key
@@ -147,5 +150,23 @@ mod tests {
         assert!(!is_backup_of("a\nb", "db", "a\nb/db/1-x/f"));
         assert!(!is_backup_of("p", "..", "p/../1-x/f"));
         assert!(!is_backup_of("", ".", "./1-x/f"));
+        // Nor when the `.` or `..` is the whole folder, or anywhere in it.
+        assert!(!is_backup_of("", "..", "../1-x/f"));
+        assert!(!is_backup_of("/", "..", "../1-x/f"));
+        assert!(!is_backup_of("/", ".", "./1-x/f"));
+        assert!(!is_backup_of("..", "db", "../db/1-x/f"));
+        assert!(!is_backup_of("/../", "db", "../db/1-x/f"));
+        assert!(!is_backup_of("a/./b", "db", "a/./b/db/1-x/f"));
+        assert!(!is_backup_of("a/../b", "db", "a/../b/db/1-x/f"));
+        assert!(!is_backup_of("./a", "db", "./a/db/1-x/f"));
+    }
+
+    #[test]
+    fn slashes_around_the_prefix_are_dropped_as_uploads_drop_them() {
+        // `backup_to` uploads under the prefix with its outer slashes
+        // trimmed, so a prefix of `/` puts a service's folder at the top.
+        assert!(is_backup_of("/", "db", "db/1-x/f"));
+        assert!(is_backup_of("//acme//", "db", "acme/db/1-x/f"));
+        assert!(!is_backup_of("/", "db", "/db/1-x/f"));
     }
 }

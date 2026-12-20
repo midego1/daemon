@@ -360,6 +360,19 @@ fn removal_time(timeout: std::time::Duration) -> std::time::Duration {
     timeout - (timeout / 10).min(std::time::Duration::from_secs(60))
 }
 
+/// When removing old backups at a backup_to job's destination must have
+/// stopped: [`removal_time`] from `now`. A time limit too large to add to
+/// the clock (a huge `timeout_secs`) never panics: it's taken as 30 years
+/// from `now`, as tokio's own timeout for the job takes it.
+fn removal_stop_by(
+    now: tokio::time::Instant,
+    timeout: std::time::Duration,
+) -> tokio::time::Instant {
+    const FAR_FUTURE: std::time::Duration = std::time::Duration::from_secs(86_400 * 365 * 30);
+    now.checked_add(removal_time(timeout))
+        .unwrap_or_else(|| now + FAR_FUTURE)
+}
+
 /// For the actions log: how many backups of the service the machine keeps,
 /// when the panel said.
 fn kept_note(app: &App, keep: Option<usize>) -> String {
@@ -1744,7 +1757,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
             destination_keep,
         } => {
-            let stop_by = tokio::time::Instant::now() + removal_time(ctx.timeout);
+            let stop_by = removal_stop_by(tokio::time::Instant::now(), ctx.timeout);
             let managed = managed(&app, &service).await?;
             let (grant, keep) = super::backup_ops::keep_once_allowed(
                 &app.state,
@@ -2498,6 +2511,30 @@ fn set_manual(
         .kv_set(super::traffic::MANUAL_KEY, &json)
         .map_err(|e| refuse(format!("could not save the setting: {e}")))?;
     Ok(json!({ "site": key, "files": list.len() }))
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use std::time::Duration;
+
+    use super::removal_stop_by;
+
+    #[test]
+    fn removing_stops_before_the_time_limit_and_a_huge_one_never_panics() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            removal_stop_by(now, Duration::from_secs(3600)),
+            now + Duration::from_secs(3540)
+        );
+        assert_eq!(
+            removal_stop_by(now, Duration::from_secs(100)),
+            now + Duration::from_secs(90)
+        );
+        for huge in [Duration::from_secs(u64::MAX), Duration::MAX] {
+            let stop_by = removal_stop_by(now, huge);
+            assert_eq!(stop_by, now + Duration::from_secs(86_400 * 365 * 30));
+        }
+    }
 }
 
 #[cfg(test)]

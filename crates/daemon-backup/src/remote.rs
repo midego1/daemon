@@ -156,7 +156,8 @@ impl<'a> S3Store<'a> {
         Self { target, egress_ok }
     }
 
-    async fn request(
+    /// A signed request, and S3's answer whatever its status.
+    async fn send(
         &self,
         method: &str,
         key: &str,
@@ -185,12 +186,23 @@ impl<'a> S3Store<'a> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let response = Client::new(Trust::WebPki, "serverosd-backup")
+        Client::new(Trust::WebPki, "serverosd-backup")
             .with_timeout(timeout)
             .with_max_body(MAX_GET)
             .send(method, &url, &header_refs)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// A signed request that has to succeed.
+    async fn request(
+        &self,
+        method: &str,
+        key: &str,
+        query: &str,
+        timeout: Duration,
+    ) -> Result<daemon_http::Response, String> {
+        let response = self.send(method, key, query, timeout).await?;
         if (200..300).contains(&response.status) {
             Ok(response)
         } else {
@@ -213,8 +225,10 @@ impl<'a> S3Store<'a> {
         Ok(parse_list(&response.text()))
     }
 
-    pub async fn get(&self, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-        Ok(self.request("GET", key, "", timeout).await?.body)
+    /// An object's body, or None when S3 answers that there's no such key.
+    pub async fn get(&self, key: &str, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        let response = self.send("GET", key, "", timeout).await?;
+        body_or_none(response.status, response.body)
     }
 
     pub async fn delete(&self, key: &str, timeout: Duration) -> Result<(), String> {
@@ -273,6 +287,15 @@ where
     Err(format!(
         "more than {MAX_LIST_PAGES} pages of objects under {prefix}"
     ))
+}
+
+/// A GET's answer: the body, None for a 404 (no such key), or what S3 said.
+fn body_or_none(status: u16, body: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    match status {
+        200..=299 => Ok(Some(body)),
+        404 => Ok(None),
+        status => Err(storage_error(status, &String::from_utf8_lossy(&body))),
+    }
 }
 
 /// What a failed request says: the status and S3's error code and message,
@@ -570,6 +593,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(endless.contains("more than 50 pages"), "{endless}");
+    }
+
+    #[test]
+    fn a_read_of_a_key_that_is_not_there_is_none_and_not_a_failure() {
+        assert_eq!(body_or_none(200, b"{}".to_vec()), Ok(Some(b"{}".to_vec())));
+        let missing = "<Error><Code>NoSuchKey</Code><Message>gone</Message></Error>";
+        assert_eq!(body_or_none(404, missing.into()), Ok(None));
+        assert_eq!(
+            body_or_none(403, "<Error><Code>AccessDenied</Code></Error>".into()),
+            Err("storage answered HTTP 403: AccessDenied".into())
+        );
+        assert_eq!(
+            body_or_none(500, Vec::new()),
+            Err("storage answered HTTP 500".into())
+        );
     }
 
     #[test]

@@ -1029,11 +1029,13 @@ pub enum Job {
         /// it (older panels) nothing there is listed or removed.
         ///
         /// The last good backup there is never removed, so one more than the
-        /// number can be kept: the newest that passed its check; until one
-        /// has, the newest from before checks; failing that, the newest that
-        /// couldn't be checked. Never one that failed its check, and never a
-        /// pre-restore or pre-deploy snapshot: the same rule as on the
-        /// machine (#80).
+        /// number can be kept. It's found as `kept_last_good` is on the
+        /// machine, from the `checked` each manifest was uploaded with: the
+        /// newest that passed its check; until one has, the newest from
+        /// before checks; failing that, the newest that couldn't be checked.
+        /// Never one that failed its check, never a pre-restore or
+        /// pre-deploy snapshot, and never one missing a file its manifest
+        /// lists, as a removal that was cut short leaves it.
         ///
         /// The result then has `removed_at_destination`, the snapshots
         /// removed, oldest first; `kept_last_good_at_destination`, the id of

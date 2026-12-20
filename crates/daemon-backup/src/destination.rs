@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use daemon_capability::uploads::{folder, is_file_name, is_snapshot_id};
-use serde::Deserialize;
 use tokio::time::Instant;
 
 use crate::remote::{list_all, S3Store};
+use crate::retention;
 use crate::snapshot::{taken_order, Manifest};
 
 /// The fewest backups a destination can be asked to keep. The destination's
@@ -30,12 +30,6 @@ pub const MIN_KEEP: usize = 2;
 
 /// The most.
 pub const MAX_KEEP: usize = 90;
-
-/// The reason a restore's snapshot of what was there before is taken with.
-/// It may hold the broken data the restore was meant to fix, so it's never
-/// the last good backup. The same as `crate::PRE_RESTORE` in the backup
-/// check (#80), which this is to become once that's in.
-const PRE_RESTORE: &str = "pre-restore";
 
 /// The longest one request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -52,11 +46,12 @@ pub trait Store {
         prefix: &str,
         timeout: Duration,
     ) -> impl Future<Output = Result<Vec<String>, String>> + Send;
+    /// An object's body, or None when there's no such key.
     fn get(
         &self,
         key: &str,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, String>> + Send;
     fn delete(
         &self,
         key: &str,
@@ -72,7 +67,7 @@ impl Store for S3Store<'_> {
         .await
     }
 
-    async fn get(&self, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    async fn get(&self, key: &str, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
         S3Store::get(self, key, timeout).await
     }
 
@@ -129,43 +124,8 @@ struct Own {
     /// Its files that are listed, then its manifest: what removing it deletes.
     keys: Vec<String>,
     /// Whether every file its manifest lists is there. One a pass that was
-    /// cut short left isn't a backup to count as kept.
+    /// cut short left isn't a backup to count as kept, nor the last good one.
     whole: bool,
-    /// What its check found, as its manifest says.
-    checked: Check,
-}
-
-/// A backup's check, as the manifest it was uploaded with records it: the
-/// backup check's (#80) `checked`, `passed`, `failed` or `not_checked`, and
-/// none from before checks. Read from the manifest on its own, as
-/// [`Manifest`] has no field for it until that's in; then it's
-/// `manifest.checked`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Check {
-    Passed,
-    /// Failed its check, or says something this daemon doesn't know: never
-    /// the last good one.
-    Failed,
-    /// Its check was cut off or couldn't run. Says nothing against it.
-    NotChecked,
-    /// Uploaded before backups were checked.
-    BeforeChecks,
-}
-
-impl Check {
-    fn of(manifest: &[u8]) -> Check {
-        #[derive(Deserialize)]
-        struct Fields {
-            #[serde(default)]
-            checked: Option<String>,
-        }
-        match serde_json::from_slice::<Fields>(manifest).map(|f| f.checked) {
-            Ok(None) => Check::BeforeChecks,
-            Ok(Some(c)) if c == "passed" => Check::Passed,
-            Ok(Some(c)) if c == "not_checked" => Check::NotChecked,
-            _ => Check::Failed,
-        }
-    }
 }
 
 /// Runs a pass: lists, reads every manifest, decides, then removes the
@@ -246,13 +206,20 @@ async fn plan<S: Store + Sync>(
         )
         .await
         .map_err(|why| format!("{dir}manifest.json: {why}"))?;
+        // Listed but gone by the time it's read: another pass on the same
+        // folder removed it, as when two services' names clean to the same
+        // folder. Without a manifest it isn't counted or touched, as if it
+        // hadn't been listed.
+        let Some(body) = body else {
+            continue;
+        };
         // A manifest that doesn't read as one, or names another machine,
         // service or snapshot, or none (uploaded before manifests named
-        // their machine), isn't this machine's: it's left alone.
+        // their machine), isn't this machine's: it's left alone. So is one
+        // whose `checked` this daemon doesn't know.
         let Ok(manifest) = serde_json::from_slice::<Manifest>(&body) else {
             continue;
         };
-        let checked = Check::of(&body);
         // Pre-deploy snapshots are kept apart on the machine, and here too.
         let ours = manifest.id == *id
             && manifest.service == pass.service
@@ -277,7 +244,6 @@ async fn plan<S: Store + Sync>(
             manifest,
             keys,
             whole,
-            checked,
         });
     }
 
@@ -293,7 +259,7 @@ fn beyond_kept(mut own: Vec<Own>, pass: &Pass<'_>) -> (Vec<Own>, Option<String>)
     own.sort_by(|a, b| taken_order(&b.manifest).cmp(&taken_order(&a.manifest)));
     // The caller checks the range; never fewer than the newest two, whatever.
     let keep = pass.keep.max(MIN_KEEP);
-    let good = last_good(&own).map(str::to_string);
+    let good = last_good(&own);
     let mut newer_whole = 0;
     let mut remove = Vec::new();
     let mut kept_good = None;
@@ -315,21 +281,18 @@ fn beyond_kept(mut own: Vec<Own>, pass: &Pass<'_>) -> (Vec<Own>, Option<String>)
     (remove, kept_good)
 }
 
-/// The last good backup of `own`, newest first, as on the machine (the
-/// backup check's `retention::last_good`, #80): the newest that passed its
-/// check; until one has, the newest from before checks; failing that, the
-/// newest that couldn't be checked, as a check that ran out of time says
-/// nothing against it. Never one that failed its check, a pre-restore
-/// snapshot, or one a pass cut short. Pre-deploy snapshots aren't in `own`.
-fn last_good(own: &[Own]) -> Option<&str> {
-    let backups = || {
-        own.iter()
-            .filter(|o| o.whole && o.manifest.reason != PRE_RESTORE)
-    };
-    [Check::Passed, Check::BeforeChecks, Check::NotChecked]
-        .into_iter()
-        .find_map(|wanted| backups().find(|o| o.checked == wanted))
-        .map(|o| o.manifest.id.as_str())
+/// The last good backup of `own`, newest first: [`retention::last_good`],
+/// as on the machine, of the whole ones only. A snapshot a pass cut short
+/// is missing files, so it's never the last good one, whatever its
+/// manifest's check says.
+fn last_good(own: &[Own]) -> Option<String> {
+    let whole: Vec<Manifest> = own
+        .iter()
+        .rev()
+        .filter(|o| o.whole)
+        .map(|o| o.manifest.clone())
+        .collect();
+    retention::last_good(&whole).map(|m| m.id.clone())
 }
 
 /// How long the next request may take, or why the pass stops before it:
@@ -470,6 +433,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         fail_list: bool,
         fail_get: Option<String>,
+        /// Listed, but gone by the time it's read: S3 answers 404.
+        gone: Option<String>,
         delete_takes: Duration,
     }
 
@@ -542,8 +507,7 @@ mod tests {
         }
 
         /// One of ours whose manifest records its check, as `backup_to`
-        /// uploads it once backups are checked (#80): `passed`, `failed` or
-        /// `not_checked`.
+        /// uploads it: `passed`, `failed` or `not_checked`.
         fn checked(&self, id: &str, checked: &str) {
             self.ours(id);
             let key = format!("{FOLDER}/{id}/manifest.json");
@@ -591,17 +555,15 @@ mod tests {
             .await
         }
 
-        async fn get(&self, key: &str, _: Duration) -> Result<Vec<u8>, String> {
+        async fn get(&self, key: &str, _: Duration) -> Result<Option<Vec<u8>>, String> {
             self.calls.lock().unwrap().push(format!("get {key}"));
             if self.fail_get.as_deref() == Some(key) {
                 return Err("storage answered HTTP 500".into());
             }
-            self.objects
-                .lock()
-                .unwrap()
-                .get(key)
-                .cloned()
-                .ok_or_else(|| "storage answered HTTP 404".into())
+            if self.gone.as_deref() == Some(key) {
+                return Ok(None);
+            }
+            Ok(self.objects.lock().unwrap().get(key).cloned())
         }
 
         async fn delete(&self, key: &str, _: Duration) -> Result<(), String> {
@@ -716,7 +678,7 @@ mod tests {
         s3.backup(FOLDER, Some("m1"), "postgres", "35-predeploy");
         let key = "acme/web-1/postgres/35-predeploy/manifest.json";
         let mut pre_deploy: Manifest =
-            serde_json::from_slice(&s3.get(key, REQUEST_TIMEOUT).await.unwrap()).unwrap();
+            serde_json::from_slice(&s3.get(key, REQUEST_TIMEOUT).await.unwrap().unwrap()).unwrap();
         pre_deploy.reason = crate::PRE_DEPLOY.into();
         s3.put(key, serde_json::to_vec(&pre_deploy).unwrap());
         // Another service's, in this folder: as one whose name gives the
@@ -969,6 +931,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_partial_snapshot_is_never_the_last_good_one() {
+        // 300 passed, but a pass cut short took its file; 100 passed and is
+        // whole. 400 and 500 failed and are the newest two.
+        let s3 = FakeS3::default();
+        s3.checked("100-scheduled", "passed");
+        s3.checked("200-scheduled", "failed");
+        s3.checked("300-scheduled", "passed");
+        s3.objects
+            .lock()
+            .unwrap()
+            .remove("acme/web-1/postgres/300-scheduled/postgres.sql");
+        s3.checked("400-scheduled", "failed");
+        s3.checked("500-scheduled", "failed");
+
+        let pruned = prune(&s3, &Lines::default(), &pass("500-scheduled", 2)).await;
+
+        // 100 stays as the last good one; the partial 300 goes.
+        assert_eq!(pruned.kept_last_good.as_deref(), Some("100-scheduled"));
+        assert_eq!(pruned.removed, ["200-scheduled", "300-scheduled"]);
+        assert!(s3
+            .keys()
+            .contains(&"acme/web-1/postgres/100-scheduled/postgres.sql".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_gone_by_the_time_it_is_read_is_skipped() {
+        let gone = "acme/web-1/postgres/300-scheduled/manifest.json";
+        let s3 = FakeS3 {
+            gone: Some(gone.into()),
+            ..bucket(&[
+                "100-scheduled",
+                "200-scheduled",
+                "300-scheduled",
+                "400-scheduled",
+            ])
+        };
+
+        let pruned = prune(&s3, &Lines::default(), &pass("400-scheduled", 2)).await;
+
+        // 300 isn't counted or touched: 400 and 200 are the newest two.
+        assert_eq!(pruned.failed, None);
+        assert_eq!(pruned.removed, ["100-scheduled"]);
+        assert!(s3.deletes().iter().all(|k| !k.contains("/300-scheduled/")));
+
+        // Any other failure to read one still removes nothing.
+        let s3 = FakeS3 {
+            fail_get: Some(gone.into()),
+            ..bucket(&[
+                "100-scheduled",
+                "200-scheduled",
+                "300-scheduled",
+                "400-scheduled",
+            ])
+        };
+        let pruned = prune(&s3, &Lines::default(), &pass("400-scheduled", 2)).await;
+        assert!(pruned.removed.is_empty());
+        assert!(pruned.failed.unwrap().contains("HTTP 500"));
+        assert!(s3.deletes().is_empty());
+    }
+
+    #[tokio::test]
     async fn failed_backups_in_a_row_never_push_out_the_last_good_one() {
         let s3 = FakeS3::default();
         s3.checked("100-scheduled", "passed");
@@ -1053,8 +1076,9 @@ mod tests {
             s3.ours(id);
             let key = format!("{FOLDER}/{id}/manifest.json");
             let mut pre_restore: serde_json::Value =
-                serde_json::from_slice(&s3.get(&key, REQUEST_TIMEOUT).await.unwrap()).unwrap();
-            pre_restore["reason"] = PRE_RESTORE.into();
+                serde_json::from_slice(&s3.get(&key, REQUEST_TIMEOUT).await.unwrap().unwrap())
+                    .unwrap();
+            pre_restore["reason"] = crate::PRE_RESTORE.into();
             s3.put(&key, serde_json::to_vec(&pre_restore).unwrap());
         }
         let pruned = prune(&s3, &Lines::default(), &pass("300-prerestore", 2)).await;
@@ -1068,8 +1092,8 @@ mod tests {
         s3.checked("200-prerestore", "passed");
         let key = "acme/web-1/postgres/200-prerestore/manifest.json";
         let mut pre_restore: serde_json::Value =
-            serde_json::from_slice(&s3.get(key, REQUEST_TIMEOUT).await.unwrap()).unwrap();
-        pre_restore["reason"] = PRE_RESTORE.into();
+            serde_json::from_slice(&s3.get(key, REQUEST_TIMEOUT).await.unwrap().unwrap()).unwrap();
+        pre_restore["reason"] = crate::PRE_RESTORE.into();
         s3.put(key, serde_json::to_vec(&pre_restore).unwrap());
         s3.checked("150-scheduled", "passed");
         s3.objects
