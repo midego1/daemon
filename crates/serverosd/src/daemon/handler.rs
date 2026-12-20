@@ -2644,6 +2644,7 @@ mod timeout_tests {
                     path_style: false,
                 },
                 keep: None,
+                destination_keep: None,
             },
         );
         let refused = handler.handle(sent).await.unwrap_err();
