@@ -3026,6 +3026,27 @@ mod tests {
     }
 
     #[test]
+    fn a_check_outcome_from_a_later_daemon_still_lists_as_not_checked() {
+        let (_dir, _app, _service, _strategy, snapshotter) = setup("one");
+        listed_backup(&snapshotter, "100-scheduled", 100);
+        let path = snapshotter
+            .service_dir("app")
+            .join("100-scheduled")
+            .join("manifest.json");
+        let mut later: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        later["checked"] = "restored_in_a_sandbox".into();
+        std::fs::write(&path, later.to_string()).unwrap();
+
+        // Dropped from the list, it would never be pruned or restored.
+        assert_eq!(ids(&snapshotter), vec!["100-scheduled".to_string()]);
+        assert_eq!(
+            checked_on_disk(&snapshotter, "100-scheduled"),
+            Some(Outcome::NotChecked)
+        );
+    }
+
+    #[test]
     fn mysql_dumps_always_write_the_line_their_check_looks_for() {
         assert!(MYSQLDUMP_ARGS.contains(&"--comments"));
         assert!(MYSQL_DUMP.contains(" --comments "));
