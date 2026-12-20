@@ -39,7 +39,11 @@ pub enum Outcome {
     /// A file is cut short or damaged.
     Failed,
     /// A file couldn't be checked, the check was cut off, or there's no
-    /// check for its kind. Says nothing either way about the backup.
+    /// check for its kind. Says nothing either way about the backup. An
+    /// outcome this daemon doesn't know, written by a later one before a
+    /// downgrade, reads as this too, so its backup is still listed, pruned
+    /// and restored.
+    #[serde(other)]
     NotChecked,
 }
 

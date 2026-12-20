@@ -7,7 +7,7 @@ pub use child::{
     run_child_into, Captured, ChildInput, ChildOutcome,
 };
 pub use progress::Progress;
-pub use runner::{Handler, HandlerFuture, JobContext, Runner};
+pub use runner::{deadline, Handler, HandlerFuture, JobContext, Runner};
 
 use daemon_protocol::JobError;
 use thiserror::Error;

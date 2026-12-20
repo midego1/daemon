@@ -74,6 +74,10 @@ const NOT_UPLOADED: &str = "not-uploaded";
 /// In a pre-restore snapshot's folder while its restore hasn't finished.
 const NOT_RESTORED: &str = "restore-unfinished";
 
+/// The most a local backup's check leaves of the job's time, to finish the
+/// backup before the job itself runs out.
+const FINISH_TIME: Duration = Duration::from_secs(30);
+
 /// Writes a snapshot's manifest to a file beside it, then renames that into
 /// place, so whoever lists the snapshots meanwhile reads the old manifest or
 /// the new one, never a half-written one. The snapshot isn't listed without
@@ -144,6 +148,8 @@ pub struct Uploading {
     id: String,
     pre_deploy: bool,
     started: Instant,
+    /// False for a local backup, from [`Uploading::kept_here`].
+    upload: bool,
 }
 
 /// What [`Uploading::finish`] left on the machine.
@@ -157,12 +163,21 @@ pub struct Finished {
 }
 
 impl Uploading {
+    /// A local backup, with nothing to upload: its check isn't cut short to
+    /// leave time for an upload, and what it says never talks of one.
+    pub fn kept_here(mut self) -> Self {
+        self.upload = false;
+        self
+    }
+
     /// Checks the snapshot's files, outside the service's lock, giving the
     /// check at most half of the time left before `deadline`, so the upload
-    /// has the rest. The outcome goes into `manifest` and its file, with
-    /// how long the dump and check took. A check that doesn't pass doesn't
-    /// fail: the backup is still sent. Fails only when the job is cancelled,
-    /// and the snapshot is then never counted, nor anything pruned for it.
+    /// has the rest. A local backup's check gets all of it but a tenth, at
+    /// most [`FINISH_TIME`], to finish the backup in. The outcome goes into
+    /// `manifest` and its file, with how long the dump and check took. A
+    /// check that doesn't pass doesn't fail: the backup is still sent.
+    /// Fails only when the job is cancelled, and the snapshot is then never
+    /// counted, nor anything pruned for it.
     pub async fn check(
         &self,
         manifest: &mut Manifest,
@@ -172,18 +187,32 @@ impl Uploading {
     ) -> Result<Verified, Failure> {
         progress.phase("check", Some(90)).await;
         let dir = self.snapshotter.service_dir(&self.service).join(&self.id);
-        let limit = deadline.saturating_duration_since(Instant::now()) / 2;
-        let verified = verify::verify(&dir, manifest, limit, cancel, progress).await?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let limit = if self.upload {
+            left / 2
+        } else {
+            left - (left / 10).min(FINISH_TIME)
+        };
+        let mut verified = verify::verify(&dir, manifest, limit, cancel, progress).await?;
         progress.line(format!("check: {}", verified.message)).await;
         manifest.checked = Some(verified.outcome);
         manifest.took_ms = Some(self.started.elapsed().as_millis() as u64);
         // If this fails, the file keeps not_checked, never passed. A backup
         // being sent has its manifest written again, outcome included,
-        // before the upload, or the upload fails.
+        // before the upload, or the upload fails. A local one isn't, so it
+        // reports what its file holds, and the panel shows that.
         if let Err(e) = write_manifest(&dir, manifest) {
             progress
                 .line(format!("could not record the check of {}: {e}", self.id))
                 .await;
+            if !self.upload {
+                manifest.checked = Some(Outcome::NotChecked);
+                verified.outcome = Outcome::NotChecked;
+                verified.message = format!(
+                    "{}; that couldn't be recorded, so it counts as not checked: {e}",
+                    verified.message
+                );
+            }
         }
         Ok(verified)
     }
@@ -216,10 +245,15 @@ impl Uploading {
         let dir = self.snapshotter.service_dir(&self.service).join(&self.id);
         let marked = if uploaded {
             std::fs::remove_file(dir.join(NOT_UPLOADED)).map_err(|e| {
+                let done = if self.upload {
+                    "was uploaded but could not be marked as uploaded"
+                } else {
+                    "was checked but could not be marked as finished"
+                };
                 Failure::new(
                     "record",
                     format!(
-                        "snapshot {} was uploaded but could not be marked as uploaded, so the machine doesn't keep it: {e}",
+                        "snapshot {} {done}, so the machine doesn't keep it: {e}",
                         self.id
                     ),
                 )
@@ -414,6 +448,7 @@ impl Snapshotter {
             id: manifest.id.clone(),
             pre_deploy: reason == crate::PRE_DEPLOY,
             started,
+            upload: true,
         };
         drop(busy);
         Ok((manifest, uploading))
@@ -834,16 +869,16 @@ impl Snapshotter {
             .find(|m| m.id == snapshot_id)
             .ok_or_else(|| Failure::new("restore", format!("snapshot {snapshot_id} not found")))?;
         let dir = self.service_dir(&service.name).join(&manifest.id);
-        // Still being uploaded, or its upload failed: the panel never lists
-        // it, and the machine doesn't keep it.
+        // Still being checked or uploaded, or that was cut off or failed:
+        // the panel never lists it, and the machine doesn't keep it.
         if dir.join(NOT_UPLOADED).exists() {
             return Err(Failure::new(
                 "restore",
                 format!(
-                    "snapshot {snapshot_id} is a backup whose upload hasn't finished, or failed"
+                    "snapshot {snapshot_id} is a backup that hasn't finished: it's still being checked or uploaded, or that was cut off or failed"
                 ),
             )
-            .with_next_step("Restore a backup whose upload worked."));
+            .with_next_step("Restore a backup that finished."));
         }
 
         progress.phase("verify", Some(5)).await;
@@ -2968,6 +3003,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_backup_s_check_gets_the_time_an_upload_would_have_had() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        for (local, expected) in [(false, Outcome::NotChecked), (true, Outcome::Passed)] {
+            let (mut manifest, uploading) = snapshotter
+                .take_for_upload(
+                    &service,
+                    &strategy,
+                    "scheduled",
+                    1024,
+                    &mut cancel,
+                    &progress,
+                )
+                .await
+                .unwrap();
+            let uploading = if local {
+                uploading.kept_here()
+            } else {
+                uploading
+            };
+            // Half of 9 seconds is too little for gzip -t; nearly all of it
+            // isn't.
+            let verified = uploading
+                .check(
+                    &mut manifest,
+                    Instant::now() + Duration::from_secs(9),
+                    &mut cancel,
+                    &progress,
+                )
+                .await
+                .unwrap();
+            assert_eq!(verified.outcome, expected, "{}", verified.message);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_backup_whose_check_can_t_be_recorded_reports_not_checked() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let (mut manifest, uploading) = snapshotter
+            .take_for_upload(&service, &strategy, "manual", 1024, &mut cancel, &progress)
+            .await
+            .unwrap();
+        // A manifest that can't be written, even by root.
+        let dir = snapshotter.service_dir("app").join(&manifest.id);
+        std::fs::create_dir(dir.join("manifest.json.partial")).unwrap();
+
+        let verified = uploading
+            .kept_here()
+            .check(
+                &mut manifest,
+                Instant::now() + Duration::from_secs(600),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+
+        // What the panel gets is what the machine holds.
+        assert_eq!(
+            checked_on_disk(&snapshotter, &manifest.id),
+            Some(Outcome::NotChecked)
+        );
+        assert_eq!(manifest.checked, Some(Outcome::NotChecked));
+        assert_eq!(verified.outcome, Outcome::NotChecked);
+        assert!(
+            verified.message.starts_with(
+                "files.tar.gz passed gzip -t; that couldn't be recorded, so it counts as not checked: "
+            ),
+            "{}",
+            verified.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_backup_s_messages_never_talk_of_an_upload() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let (stuck, uploading) = snapshotter
+            .take_for_upload(&service, &strategy, "manual", 1024, &mut cancel, &progress)
+            .await
+            .unwrap();
+        let uploading = uploading.kept_here();
+
+        // Still being checked: no restore reads it.
+        let refused = snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &stuck.id,
+                &daemon_services::systemd::SystemdAdapter::default(),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.message,
+            format!(
+                "snapshot {} is a backup that hasn't finished: it's still being checked or uploaded, or that was cut off or failed",
+                stuck.id
+            )
+        );
+
+        // A marker that can't be removed, as on a folder gone read-only.
+        let marker = snapshotter
+            .service_dir("app")
+            .join(&stuck.id)
+            .join(NOT_UPLOADED);
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir_all(marker.join("held")).unwrap();
+        let failure = uploading
+            .finish(true, &mut cancel, &progress)
+            .await
+            .unwrap_err();
+        assert!(
+            failure.message.starts_with(&format!(
+                "snapshot {} was checked but could not be marked as finished, so the machine doesn't keep it: ",
+                stuck.id
+            )),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[tokio::test]
     async fn a_pre_restore_snapshot_never_takes_the_place_of_the_last_good_backup() {
         let (_dir, _app, service, strategy, snapshotter) = setup("one");
         let snapshotter = snapshotter.keeping(Some(2));
@@ -3029,6 +3195,27 @@ mod tests {
         let manifest: Manifest = serde_json::from_value(new).unwrap();
         assert_eq!(manifest.checked, Some(Outcome::NotChecked));
         assert_eq!(manifest.took_ms, Some(1200));
+    }
+
+    #[test]
+    fn a_check_outcome_from_a_later_daemon_still_lists_as_not_checked() {
+        let (_dir, _app, _service, _strategy, snapshotter) = setup("one");
+        listed_backup(&snapshotter, "100-scheduled", 100);
+        let path = snapshotter
+            .service_dir("app")
+            .join("100-scheduled")
+            .join("manifest.json");
+        let mut later: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        later["checked"] = "restored_in_a_sandbox".into();
+        std::fs::write(&path, later.to_string()).unwrap();
+
+        // Dropped from the list, it would never be pruned or restored.
+        assert_eq!(ids(&snapshotter), vec!["100-scheduled".to_string()]);
+        assert_eq!(
+            checked_on_disk(&snapshotter, "100-scheduled"),
+            Some(Outcome::NotChecked)
+        );
     }
 
     #[test]
