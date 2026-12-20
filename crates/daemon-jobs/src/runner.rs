@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daemon_protocol::{Command, Job, JobState, JobUpdate, PanelMode};
 use daemon_state::{JobStatus, State};
@@ -19,6 +19,15 @@ pub struct JobContext {
     pub progress: Progress,
     pub cancel: watch::Receiver<bool>,
     pub timeout: Duration,
+}
+
+/// When something given `timeout` from now has to be done by. A timeout
+/// too long to add to the clock, like a `timeout_secs` of u64::MAX, ends 30
+/// years from now, as the runner's own timeout does, instead of panicking.
+pub fn deadline(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(30 * 365 * 24 * 60 * 60))
 }
 
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<serde_json::Value, Failure>> + Send>>;
@@ -483,6 +492,16 @@ mod tests {
     use daemon_protocol::{Actor, ActorKind};
 
     use super::*;
+
+    #[test]
+    fn a_timeout_too_long_for_the_clock_is_a_far_deadline_not_a_panic() {
+        let far = deadline(Duration::MAX);
+        assert!(far > Instant::now() + Duration::from_secs(29 * 365 * 24 * 60 * 60));
+
+        let soon = deadline(Duration::from_secs(60));
+        let left = soon.saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(59) && left <= Duration::from_secs(60));
+    }
 
     struct EchoHandler;
 

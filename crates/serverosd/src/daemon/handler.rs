@@ -1700,12 +1700,14 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
         }
 
         Job::Backup { service, reason } => {
+            // From the job's start, as the runner counts it: finding the
+            // service and its strategy can take a while (docker inspect).
+            let deadline = daemon_jobs::deadline(ctx.timeout);
             let managed = managed(&app, &service).await?;
             let strategy = super::backup_ops::strategy_for(&managed).await?;
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let deadline = std::time::Instant::now() + ctx.timeout;
             let mut cancel = ctx.cancel.clone();
             let result = super::backup_ops::take_local(
                 &app.snapshotter,
@@ -2484,6 +2486,142 @@ fn set_manual(
     Ok(json!({ "site": key, "files": list.len() }))
 }
 
+/// A real `App` in the temporary folder `dir`, for tests that run the real
+/// handler.
+#[cfg(test)]
+fn app_in(dir: &Path) -> Arc<App> {
+    let paths = daemon_core::Paths::under(dir);
+    for (owned, _) in paths.owned_directories() {
+        std::fs::create_dir_all(owned).unwrap();
+    }
+    let state = Arc::new(daemon_state::State::in_memory().unwrap());
+    let audit = Arc::new(daemon_audit::AuditLog::open(&paths.actions_log()).unwrap());
+    let broker = Arc::new(daemon_capability::Broker::new(
+        Arc::clone(&audit),
+        Default::default(),
+    ));
+    let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(64);
+    Arc::new(App::new(
+        paths.clone(),
+        daemon_core::Config::new("api.serveros.com", "mch_1"),
+        daemon_core::BuildInfo::current(),
+        state,
+        audit,
+        broker,
+        daemon_identity::Identity {
+            key_pem: String::new(),
+            cert_pem: String::new(),
+            ca_pem: String::new(),
+        },
+        outbound,
+        daemon_selfupdate::RollbackGuard {
+            binary: paths.binary.clone(),
+            state_dir: paths.state_dir.clone(),
+        },
+        None,
+    ))
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use daemon_jobs::{Handler, JobContext, Progress};
+    use daemon_protocol::{Actor, ActorKind, BackupDestination, Command, Job};
+    use daemon_services::{ManagedService, Registry, RunBy};
+
+    /// A job as the panel sends it, with a `timeout_secs` far too long to
+    /// add to the clock.
+    fn endless(app: &super::App, job: Job) -> JobContext {
+        let id = uuid::Uuid::new_v4();
+        app.state.record_job(id, "test", "backup", "{}").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        let (_cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        JobContext {
+            id,
+            command: Command {
+                actor: Actor {
+                    kind: ActorKind::Panel,
+                    name: "test".into(),
+                    id: None,
+                    via: None,
+                    client: None,
+                    tool: None,
+                    call: None,
+                },
+                confirmed: true,
+                timeout_secs: Some(u64::MAX),
+                job,
+            },
+            progress: Progress::new(id, Arc::clone(&app.state), tx, vec![]),
+            cancel,
+            timeout: Duration::from_secs(u64::MAX),
+        }
+    }
+
+    /// A panic in a job aborts a release build, the daemon with it.
+    #[tokio::test]
+    async fn a_backup_given_a_huge_timeout_never_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = super::app_in(dir.path());
+        let data = dir.path().join("srv/app");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("index.php"), "<?php echo 1;").unwrap();
+        Registry::new(&app.state)
+            .upsert(ManagedService {
+                key: "x:app".into(),
+                name: "app".into(),
+                run_by: RunBy::Systemd {
+                    unit: "app.service".into(),
+                },
+                origin: daemon_protocol::ServiceOrigin::Discovered,
+                adopted_at: 0,
+                capabilities: vec![],
+                roots: vec![data],
+                config_paths: vec![],
+                data_dir: None,
+                added_artifacts: vec![],
+            })
+            .unwrap();
+        let handler = super::JobHandler {
+            app: Arc::clone(&app),
+        };
+
+        let local = endless(
+            &app,
+            Job::Backup {
+                service: "x:app".into(),
+                reason: "manual".into(),
+            },
+        );
+        let local = handler.handle(local).await.unwrap();
+        assert_eq!(local["checked"], "passed", "{local}");
+
+        // Stopped before anything is sent, where the time it has is first
+        // worked out.
+        let sent = endless(
+            &app,
+            Job::BackupTo {
+                service: "x:app".into(),
+                reason: "manual".into(),
+                prefix: "..".into(),
+                destination: BackupDestination::S3 {
+                    endpoint: "https://s3.example.com".into(),
+                    region: "auto".into(),
+                    bucket: "backups".into(),
+                    access_key: "key".into(),
+                    secret_key: "secret".into(),
+                    path_style: false,
+                },
+                keep: None,
+            },
+        );
+        let refused = handler.handle(sent).await.unwrap_err();
+        assert_eq!(refused.phase, "upload", "{refused}");
+    }
+}
+
 #[cfg(test)]
 mod secret_tests {
     use super::deploy_secrets;
@@ -2543,37 +2681,9 @@ mod secret_tests {
     #[tokio::test]
     async fn an_edge_jobs_certificate_key_and_token_never_reach_state_db_or_the_log() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = daemon_core::Paths::under(dir.path());
-        for (owned, _) in paths.owned_directories() {
-            std::fs::create_dir_all(owned).unwrap();
-        }
-        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
-        let audit =
-            std::sync::Arc::new(daemon_audit::AuditLog::open(&paths.actions_log()).unwrap());
-        let broker = std::sync::Arc::new(daemon_capability::Broker::new(
-            std::sync::Arc::clone(&audit),
-            Default::default(),
-        ));
-        let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(64);
-        let app = std::sync::Arc::new(super::App::new(
-            paths.clone(),
-            daemon_core::Config::new("api.serveros.com", "mch_1"),
-            daemon_core::BuildInfo::current(),
-            std::sync::Arc::clone(&state),
-            audit,
-            broker,
-            daemon_identity::Identity {
-                key_pem: String::new(),
-                cert_pem: String::new(),
-                ca_pem: String::new(),
-            },
-            outbound,
-            daemon_selfupdate::RollbackGuard {
-                binary: paths.binary.clone(),
-                state_dir: paths.state_dir.clone(),
-            },
-            None,
-        ));
+        let app = super::app_in(dir.path());
+        let paths = app.paths.clone();
+        let state = std::sync::Arc::clone(&app.state);
         let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let runner = daemon_jobs::Runner::new(
             std::sync::Arc::clone(&state),
