@@ -171,4 +171,23 @@ mod tests {
         pre_restore.checked = Some(Outcome::Passed);
         assert_eq!(last_good(&[pre_restore]), None);
     }
+
+    #[test]
+    fn no_backups_leave_nothing_to_prune() {
+        let (pruned, kept) = to_prune_keeping_good(&[], 0);
+        assert!(pruned.is_empty());
+        assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn a_single_backup_is_never_pruned() {
+        for outcome in [Outcome::Passed, Outcome::Failed, Outcome::NotChecked] {
+            let all = vec![checked("only", 1, Some(outcome))];
+
+            // keep=0 still keeps one, so nothing is kept beyond the number.
+            let (pruned, kept) = to_prune_keeping_good(&all, 0);
+            assert!(pruned.is_empty(), "{outcome:?}");
+            assert_eq!(kept, None, "{outcome:?}");
+        }
+    }
 }
