@@ -127,6 +127,7 @@ pub async fn take_local(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn backup_to(
     app: &App,
     ctx: &JobContext,
@@ -135,6 +136,7 @@ pub async fn backup_to(
     prefix: &str,
     destination: &BackupDestination,
     keep: Option<usize>,
+    machine: &str,
 ) -> Result<Value, Failure> {
     // Before anything is copied: where it would go has to be a plain path.
     check_object_path(&object_base(prefix, &service.name, "snapshot"))?;
@@ -189,6 +191,7 @@ pub async fn backup_to(
         BackupDestination::Sftp { host, .. } => format!("sftp://{host}/{base}"),
     };
     manifest.uploaded_to = Some(location.clone());
+    manifest.machine = Some(machine.to_string());
     let sent = send(ctx, &dir, &manifest, &base, destination).await;
     let finished = uploading
         .finish(sent.is_ok(), &mut cancel, &ctx.progress)
@@ -277,16 +280,7 @@ fn summary(manifest: &Manifest, location: &str) -> Value {
 }
 
 fn object_base(prefix: &str, service: &str, snapshot: &str) -> String {
-    let service: String = service
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let service = daemon_capability::uploads::service_folder(service);
 
     [prefix.trim_matches('/'), &service, snapshot]
         .into_iter()
@@ -1219,6 +1213,7 @@ mod tests {
                 .collect(),
             total_bytes: 0,
             uploaded_to: None,
+            machine: None,
         };
         std::fs::write(
             folder.join("manifest.json"),
@@ -1756,6 +1751,29 @@ mod tests {
             "workspace/machine/serveros-mc/1700-daily"
         );
         assert_eq!(object_base("", "a b", "1"), "a-b/1");
+    }
+
+    #[test]
+    fn what_an_upload_writes_is_what_the_broker_lets_its_service_remove() {
+        for (prefix, service) in [
+            ("/workspace/machine/", "serveros-mc"),
+            ("acme/web-1", "postgres"),
+            ("", "a b"),
+            ("p", "my.db_2"),
+        ] {
+            let base = object_base(prefix, service, "1700000000-scheduled-2");
+            for name in ["postgres.sql", "manifest.json"] {
+                let key = format!("{base}/{name}");
+                assert!(
+                    daemon_capability::uploads::is_backup_of(prefix, service, &key),
+                    "{key}"
+                );
+                assert!(
+                    !daemon_capability::uploads::is_backup_of(prefix, "other", &key),
+                    "{key}"
+                );
+            }
+        }
     }
 
     #[test]

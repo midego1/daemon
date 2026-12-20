@@ -154,16 +154,45 @@ pub enum DeployOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataOp {
-    Snapshot { service: String },
-    Restore { service: String, snapshot: String },
-    UploadSnapshot { service: String },
-    Browse { path: PathBuf },
-    ReadFile { path: PathBuf },
-    WriteFile { path: PathBuf },
-    DeleteFile { path: PathBuf },
-    Chmod { path: PathBuf },
-    Chown { path: PathBuf },
-    OpenTerminal { user: String },
+    Snapshot {
+        service: String,
+    },
+    Restore {
+        service: String,
+        snapshot: String,
+    },
+    UploadSnapshot {
+        service: String,
+    },
+    /// One object of a service's own backup at an S3 destination, by exact
+    /// key, under the prefix the job sent.
+    RemoveUploaded {
+        service: String,
+        bucket: String,
+        prefix: String,
+        key: String,
+    },
+    Browse {
+        path: PathBuf,
+    },
+    ReadFile {
+        path: PathBuf,
+    },
+    WriteFile {
+        path: PathBuf,
+    },
+    DeleteFile {
+        path: PathBuf,
+    },
+    Chmod {
+        path: PathBuf,
+    },
+    Chown {
+        path: PathBuf,
+    },
+    OpenTerminal {
+        user: String,
+    },
 }
 
 impl Operation {
@@ -235,6 +264,7 @@ impl Operation {
                 DataOp::Snapshot { .. } => "backup.create",
                 DataOp::Restore { .. } => "backup.restore",
                 DataOp::UploadSnapshot { .. } => "backup.upload",
+                DataOp::RemoveUploaded { .. } => "backup.remove_uploaded",
                 DataOp::Browse { .. } => "file.browse",
                 DataOp::ReadFile { .. } => "file.read",
                 DataOp::WriteFile { .. } => "file.write",
@@ -318,6 +348,12 @@ impl Operation {
                     service.clone()
                 }
                 DataOp::Restore { service, snapshot } => format!("{service} {snapshot}"),
+                DataOp::RemoveUploaded {
+                    service,
+                    bucket,
+                    key,
+                    ..
+                } => format!("{service} s3://{bucket}/{key}"),
                 DataOp::Browse { path }
                 | DataOp::ReadFile { path }
                 | DataOp::WriteFile { path }

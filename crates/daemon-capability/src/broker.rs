@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use daemon_audit::{Actor, AuditLog, Entry, Outcome};
 use thiserror::Error;
 
-use crate::ops::{MachineOp, Operation, ServiceOp};
+use crate::ops::{DataOp, MachineOp, Operation, ServiceOp};
 use crate::policy::{self, Check, Created, Refusal};
 use crate::roots::PermittedRoots;
 
@@ -227,6 +227,15 @@ impl Broker {
                     }
                     _ => false,
                 },
+                Check::OwnUpload => match op {
+                    Operation::Data(DataOp::RemoveUploaded {
+                        service,
+                        prefix,
+                        key,
+                        ..
+                    }) => !crate::uploads::is_backup_of(prefix, service, key),
+                    _ => false,
+                },
             };
 
             if failed {
@@ -238,6 +247,7 @@ impl Broker {
                     Check::CreatedByUs => Refusal::NotCreatedByUs,
                     Check::CreatedOrAdopted => Refusal::NotAdopted,
                     Check::ManagedUser => Refusal::UnmanagedUser,
+                    Check::OwnUpload => Refusal::NotOwnUpload,
                 });
             }
         }
@@ -574,5 +584,49 @@ mod tests {
                 .reason,
             Refusal::UnmanagedUser
         );
+    }
+
+    #[test]
+    fn only_a_services_own_uploads_under_its_prefix_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker(dir.path());
+        let remove = |key: &str| {
+            broker.authorize(request(
+                Operation::Data(DataOp::RemoveUploaded {
+                    service: "postgres".into(),
+                    bucket: "backups".into(),
+                    prefix: "acme/web-1".into(),
+                    key: key.into(),
+                }),
+                false,
+            ))
+        };
+
+        assert!(remove("acme/web-1/postgres/1700000000-scheduled-2/postgres.sql").is_ok());
+        for key in [
+            "acme/web-1/postgres/1700000000-scheduled/../../../important.sql",
+            "acme/web-1/mysql/1700000000-scheduled/mysql.sql",
+            "acme/web-2/postgres/1700000000-scheduled/postgres.sql",
+            "acme/web-1/postgres/1700000000-scheduled/sub/file",
+            "important.sql",
+        ] {
+            assert_eq!(
+                remove(key).unwrap_err().reason,
+                Refusal::NotOwnUpload,
+                "{key}"
+            );
+        }
+        broker.set_read_only(true);
+        assert_eq!(
+            remove("acme/web-1/postgres/1700000000-scheduled/postgres.sql")
+                .unwrap_err()
+                .reason,
+            Refusal::ReadOnly
+        );
+
+        let log = log_lines(dir.path()).join("\n");
+        assert!(log.contains("backup.remove_uploaded"));
+        assert!(log.contains("postgres s3://backups/important.sql"));
+        assert!(log.contains("refused"));
     }
 }

@@ -24,6 +24,10 @@ pub struct Manifest {
     pub total_bytes: u64,
     #[serde(default)]
     pub uploaded_to: Option<String>,
+    /// The machine that uploaded it, by the id it was enrolled with. An
+    /// S3 destination's retention only ever removes this machine's backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -614,6 +618,7 @@ impl Snapshotter {
             files,
             total_bytes: total,
             uploaded_to: None,
+            machine: None,
         };
         write_manifest(dir, &manifest).map_err(|e| Failure::new("record", e.to_string()))?;
 
@@ -2226,6 +2231,7 @@ mod tests {
             files: vec![],
             total_bytes: 0,
             uploaded_to: None,
+            machine: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -2644,5 +2650,27 @@ mod tests {
         assert_eq!(mode(&dir), 0o700);
         let (bytes, _) = crate::sha256_file(&out).await.unwrap();
         assert_eq!(bytes, format!("{}\n", nobody.0).len() as u64);
+    }
+
+    #[test]
+    fn a_manifest_names_the_machine_that_uploaded_it_and_older_ones_still_read() {
+        // Written before uploads named their machine.
+        let older = serde_json::json!({
+            "service": "db", "id": "1700000000-scheduled", "created_at": 1700000000,
+            "reason": "scheduled", "strategy": "pg_dumpall", "files": [],
+            "total_bytes": 0, "uploaded_to": "s3://backups/db/1700000000-scheduled",
+        });
+        let mut manifest: Manifest = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(manifest.machine, None);
+        // Without a machine, it's written as before.
+        assert_eq!(serde_json::to_value(&manifest).unwrap(), older);
+
+        manifest.machine = Some("6f1c0d1e-machine".into());
+        let written = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(written["machine"], "6f1c0d1e-machine");
+        assert_eq!(
+            serde_json::from_value::<Manifest>(written).unwrap(),
+            manifest
+        );
     }
 }
