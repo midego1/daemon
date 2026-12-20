@@ -445,10 +445,10 @@ impl Deployer {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
         let budget = deploy_budget(ctx.timeout);
-        let until = Instant::now() + budget;
+        let until = daemon_jobs::deadline(budget);
         // About when the job runner gives up: putting things back has to be
         // done by then.
-        let job_ends = until + (ctx.timeout - budget);
+        let job_ends = daemon_jobs::deadline(ctx.timeout);
         let service = spec.service.clone();
         let commit = spec.commit.clone();
 
@@ -1802,7 +1802,7 @@ impl Deployer {
     ) -> Result<DeployResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
-        let until = Instant::now() + deploy_budget(ctx.timeout);
+        let until = daemon_jobs::deadline(deploy_budget(ctx.timeout));
         let _lock = lock_app(service, until, &mut cancel, progress).await?;
         let ledger = ReleaseLedger::new(&self.state);
         let current = ledger.current(service);

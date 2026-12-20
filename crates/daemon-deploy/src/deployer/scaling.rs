@@ -1906,7 +1906,7 @@ impl Deployer {
     ) -> Result<RetireResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
-        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
+        let until = daemon_jobs::deadline(super::deploy_budget(ctx.timeout));
         let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
         let ledger = ReleaseLedger::new(&self.state);
         // Unreadable, every container could look old: nothing is stopped.
@@ -2148,7 +2148,7 @@ impl Deployer {
         }
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
-        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
+        let until = daemon_jobs::deadline(super::deploy_budget(ctx.timeout));
         let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
         let proxy = self.proxy();
         if proxy.backend == daemon_core::config::ProxyBackend::None {
@@ -2195,7 +2195,7 @@ impl Deployer {
     ) -> Result<EdgeResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
-        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
+        let until = daemon_jobs::deadline(super::deploy_budget(ctx.timeout));
         let proxy = self.proxy();
         if proxy.backend == daemon_core::config::ProxyBackend::None {
             return Err(Failure::new(

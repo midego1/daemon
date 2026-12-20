@@ -193,7 +193,7 @@ pub async fn backup_to(
     keep: Option<usize>,
 ) -> Result<Value, Failure> {
     let started = Instant::now();
-    let deadline = started + ctx.timeout;
+    let deadline = daemon_jobs::deadline(ctx.timeout);
     // Before anything is copied: where it would go has to be a plain path.
     check_object_path(&object_base(prefix, &service.name, "snapshot"))?;
     if let BackupDestination::Sftp {
