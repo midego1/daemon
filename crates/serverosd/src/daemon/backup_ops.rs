@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daemon_audit::Actor;
 use daemon_backup::remote::{self, S3Target};
-use daemon_backup::{Manifest, Snapshotter, Strategy};
+use daemon_backup::verify::Verified;
+use daemon_backup::{Finished, Manifest, Snapshotter, Strategy, Uploading};
 use daemon_capability::{MachineOp, Operation, Request};
 use daemon_jobs::{run_child, Failure, JobContext};
 use daemon_protocol::BackupDestination;
@@ -105,26 +106,73 @@ pub fn keep_once_allowed<G>(
     Ok((grant, keep_for(state, machine, service, sent)))
 }
 
-/// A local snapshot, from a job that sends no number, pruned to `keep`:
-/// the one the panel last sent for the service, from [`keep_for`].
+/// A local backup, from a job that sends no number, pruned to `keep`: the
+/// one the panel last sent for the service, from [`keep_for`]. It's checked
+/// before anything is pruned, and the result is its manifest with what the
+/// check found and the snapshots left on the machine.
+#[allow(clippy::too_many_arguments)]
 pub async fn take_local(
     snapshotter: &Snapshotter,
     keep: Option<usize>,
     service: &ManagedService,
     strategy: &Strategy,
     reason: &str,
+    deadline: Instant,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     progress: &daemon_jobs::Progress,
-) -> Result<Manifest, Failure> {
+) -> Result<(Manifest, Value), Failure> {
+    let (manifest, verified, uploading) = take_and_check(
+        &snapshotter.keeping(keep),
+        service,
+        strategy,
+        reason,
+        deadline,
+        cancel,
+        progress,
+    )
+    .await?;
+    // Nothing to upload: it counts as soon as it's checked.
+    let finished = uploading.finish(true, cancel, progress).await?;
+    let mut result = serde_json::to_value(&manifest).unwrap_or(Value::Null);
+    with_check(&mut result, &verified, &finished);
+    Ok((manifest, result))
+}
+
+/// A backup, taken with the service's lock, then checked outside it. It
+/// counts, and older ones are pruned, once the returned [`Uploading`] is
+/// finished. A check that doesn't pass doesn't fail the job: the backup is
+/// still kept and sent, and the newest that passed is never pruned for it.
+async fn take_and_check(
+    snapshotter: &Snapshotter,
+    service: &ManagedService,
+    strategy: &Strategy,
+    reason: &str,
+    deadline: Instant,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    progress: &daemon_jobs::Progress,
+) -> Result<(Manifest, Verified, Uploading), Failure> {
     let estimate = snapshotter
         .list(&service.name)
         .last()
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
-    snapshotter
-        .keeping(keep)
-        .take(service, strategy, reason, estimate, cancel, progress)
-        .await
+    let (mut manifest, uploading) = snapshotter
+        .take_for_upload(service, strategy, reason, estimate, cancel, progress)
+        .await?;
+    let verified = uploading
+        .check(&mut manifest, deadline, cancel, progress)
+        .await?;
+    Ok((manifest, verified, uploading))
+}
+
+/// Adds what a backup's check found, and what's left on the machine, to its
+/// job's result. Older panels ignore these.
+fn with_check(result: &mut Value, verified: &Verified, finished: &Finished) {
+    result["verify"] = serde_json::to_value(verified).unwrap_or(Value::Null);
+    result["snapshots_on_machine"] = json!(finished.snapshots_on_machine);
+    if let Some(good) = &finished.kept_last_good {
+        result["kept_last_good"] = json!(good);
+    }
 }
 
 pub async fn backup_to(
@@ -136,6 +184,8 @@ pub async fn backup_to(
     destination: &BackupDestination,
     keep: Option<usize>,
 ) -> Result<Value, Failure> {
+    let started = Instant::now();
+    let deadline = started + ctx.timeout;
     // Before anything is copied: where it would go has to be a plain path.
     check_object_path(&object_base(prefix, &service.name, "snapshot"))?;
     if let BackupDestination::Sftp {
@@ -156,28 +206,21 @@ pub async fn backup_to(
         ))
         .await;
 
-    let estimate = app
-        .snapshotter
-        .list(&service.name)
-        .last()
-        .map(|m| m.total_bytes)
-        .unwrap_or(256 * 1024 * 1024);
     let mut cancel = ctx.cancel.clone();
     // Until the upload works, this snapshot doesn't count toward the backups
     // kept. The service's lock is held only while it's taken: no other job
-    // prunes or restores it while it's being sent, and a deploy doesn't wait.
-    let (mut manifest, uploading) = app
-        .snapshotter
-        .keeping(keep)
-        .take_for_upload(
-            service,
-            &strategy,
-            reason,
-            estimate,
-            &mut cancel,
-            &ctx.progress,
-        )
-        .await?;
+    // prunes or restores it while it's checked and sent, and a deploy
+    // doesn't wait.
+    let (mut manifest, verified, uploading) = take_and_check(
+        &app.snapshotter.keeping(keep),
+        service,
+        &strategy,
+        reason,
+        deadline,
+        &mut cancel,
+        &ctx.progress,
+    )
+    .await?;
     let dir = app
         .snapshotter
         .service_dir(&service.name)
@@ -194,9 +237,12 @@ pub async fn backup_to(
         .finish(sent.is_ok(), &mut cancel, &ctx.progress)
         .await;
     sent?;
-    finished?;
+    let finished = finished?;
 
-    Ok(summary(&manifest, &location))
+    let mut result = summary(&manifest, &location);
+    with_check(&mut result, &verified, &finished);
+    result["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+    Ok(result)
 }
 
 /// Uploads a snapshot's files, then its manifest.
@@ -1219,6 +1265,8 @@ mod tests {
                 .collect(),
             total_bytes: 0,
             uploaded_to: None,
+            checked: None,
+            took_ms: None,
         };
         std::fs::write(
             folder.join("manifest.json"),
@@ -2046,12 +2094,13 @@ mod tests {
 
         // A local backup, which sends no number either, keeps 30 too: the
         // pre-restore snapshot and itself make 32, and only 2 go.
-        let local = take_local(
+        let (local, _) = take_local(
             &snapshotter,
             keep_for(&state, "m1", "app", None),
             &service,
             &strategy,
             "manual",
+            std::time::Instant::now() + Duration::from_secs(600),
             &mut cancel,
             &progress,
         )
@@ -2065,5 +2114,42 @@ mod tests {
         // Where no number was ever sent, the default.
         assert_eq!(keep_for(&state, "m1", "web", None), None);
         assert_eq!(snapshotter.keeping(None).kept(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_local_backup_reports_its_check_and_the_snapshots_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("srv/app");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("index.php"), "<?php echo 1;").unwrap();
+        let service = files_service("app", &data);
+        let strategy = Strategy::Files {
+            paths: vec![data.clone()],
+        };
+        let snapshotter = snapshotter(&dir.path().join("backups"));
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+
+        let (manifest, result) = take_local(
+            &snapshotter,
+            Some(2),
+            &service,
+            &strategy,
+            "manual",
+            Instant::now() + Duration::from_secs(600),
+            &mut cancel,
+            &progress(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result["id"], json!(manifest.id));
+        assert_eq!(result["checked"], json!("passed"));
+        assert!(result["took_ms"].is_u64());
+        assert_eq!(
+            result["verify"],
+            json!({"outcome": "passed", "method": "gzip -t", "message": "files.tar.gz passed gzip -t"})
+        );
+        assert_eq!(result["snapshots_on_machine"], json!([manifest.id]));
+        assert!(result.get("kept_last_good").is_none());
     }
 }

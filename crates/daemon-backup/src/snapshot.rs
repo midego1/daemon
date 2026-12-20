@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daemon_jobs::{run_child, run_child_into, ChildOutcome, Failure, Progress};
 use daemon_protocol::ServiceAction;
@@ -12,6 +12,7 @@ use tokio::sync::{watch, OwnedMutexGuard};
 use crate::load;
 use crate::retention;
 use crate::strategy::Strategy;
+use crate::verify::{self, Outcome, Verified};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
@@ -24,6 +25,15 @@ pub struct Manifest {
     pub total_bytes: u64,
     #[serde(default)]
     pub uploaded_to: Option<String>,
+    /// The backup's check. `not_checked` from the moment it's taken, so a
+    /// check cut off by a cancel or a restart never reads as passed. None
+    /// for snapshots from before checks, and those taken before a deploy
+    /// or a restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Outcome>,
+    /// How long the dump and its check took, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,20 +131,63 @@ impl PreRestore {
     }
 }
 
-/// A snapshot being uploaded, from [`Snapshotter::take_for_upload`]. No
-/// pruning removes it, and no restore reads it, until it's finished or
-/// dropped.
+/// A snapshot being checked and uploaded, from
+/// [`Snapshotter::take_for_upload`]. No pruning removes it, and no restore
+/// reads it, until it's finished or dropped.
 pub struct Uploading {
     snapshotter: Snapshotter,
     service: String,
     id: String,
     pre_deploy: bool,
+    started: Instant,
+}
+
+/// What [`Uploading::finish`] left on the machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Finished {
+    /// The service's snapshots on the machine after pruning, oldest first,
+    /// as [`Snapshotter::on_machine`] lists them.
+    pub snapshots_on_machine: Vec<String>,
+    /// The last good backup, when it was kept beyond the number.
+    pub kept_last_good: Option<String>,
 }
 
 impl Uploading {
+    /// Checks the snapshot's files, outside the service's lock, giving the
+    /// check at most half of the time left before `deadline`, so the upload
+    /// has the rest. The outcome goes into `manifest` and its file, with
+    /// how long the dump and check took. A check that doesn't pass doesn't
+    /// fail: the backup is still sent. Fails only when the job is cancelled,
+    /// and the snapshot is then never counted, nor anything pruned for it.
+    pub async fn check(
+        &self,
+        manifest: &mut Manifest,
+        deadline: Instant,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<Verified, Failure> {
+        progress.phase("check", Some(90)).await;
+        let dir = self.snapshotter.service_dir(&self.service).join(&self.id);
+        let limit = deadline.saturating_duration_since(Instant::now()) / 2;
+        let verified = verify::verify(&dir, manifest, limit, cancel, progress).await?;
+        progress.line(format!("check: {}", verified.message)).await;
+        manifest.checked = Some(verified.outcome);
+        manifest.took_ms = Some(self.started.elapsed().as_millis() as u64);
+        // If this fails, the file keeps not_checked, never passed. A backup
+        // being sent has its manifest written again, outcome included,
+        // before the upload, or the upload fails.
+        if let Err(e) = write_manifest(&dir, manifest) {
+            progress
+                .line(format!("could not record the check of {}: {e}", self.id))
+                .await;
+        }
+        Ok(verified)
+    }
+
     /// Ends the upload. Once it worked, the snapshot counts toward the
-    /// backups kept, and the oldest beyond them are pruned. If it didn't,
-    /// nothing the panel can restore is pruned for it.
+    /// backups kept, and the oldest beyond them are pruned, never the last
+    /// good backup. If it didn't, nothing the panel can restore is pruned
+    /// for it. Cancelled by now, nothing is pruned.
     ///
     /// This waits for the service's lock first, so a restore running now
     /// finishes before its snapshot can be pruned.
@@ -149,7 +202,7 @@ impl Uploading {
         uploaded: bool,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
-    ) -> Result<(), Failure> {
+    ) -> Result<Finished, Failure> {
         let _busy = self
             .snapshotter
             .one_at_a_time(&self.service, cancel, progress)
@@ -174,10 +227,18 @@ impl Uploading {
         } else {
             Ok(())
         };
-        self.snapshotter
-            .prune(&self.service, self.pre_deploy, None, progress)
-            .await;
-        marked
+        let kept_last_good = if *cancel.borrow() {
+            progress.line("cancelled: nothing pruned").await;
+            None
+        } else {
+            self.snapshotter
+                .prune(&self.service, self.pre_deploy, None, progress)
+                .await
+        };
+        marked.map(|()| Finished {
+            snapshots_on_machine: self.snapshotter.on_machine(&self.service),
+            kept_last_good,
+        })
     }
 }
 
@@ -264,6 +325,20 @@ impl Snapshotter {
         self.backups_dir.join(sanitise(service))
     }
 
+    /// The ids of the service's snapshots on the machine, oldest first:
+    /// all of them but failed uploads, which can't be restored. Ones still
+    /// being checked or uploaded are listed.
+    pub fn on_machine(&self, service: &str) -> Vec<String> {
+        let dir = self.service_dir(service);
+        self.list(service)
+            .into_iter()
+            .filter(|m| {
+                !dir.join(&m.id).join(NOT_UPLOADED).exists() || self.is_uploading(service, &m.id)
+            })
+            .map(|m| m.id)
+            .collect()
+    }
+
     pub fn list(&self, service: &str) -> Vec<Manifest> {
         let Ok(entries) = std::fs::read_dir(self.service_dir(service)) else {
             return Vec::new();
@@ -293,15 +368,16 @@ impl Snapshotter {
         .await
     }
 
-    /// Takes a snapshot to upload. It doesn't count toward the backups kept
-    /// until [`Uploading::finish`] says the upload worked: the panel can only
-    /// restore a backup whose upload it saw succeed, so one that failed must
-    /// never push out one it can.
+    /// Takes a backup to check with [`Uploading::check`], and to upload. It
+    /// doesn't count toward the backups kept until [`Uploading::finish`]
+    /// says the upload worked: the panel can only restore a backup whose
+    /// upload it saw succeed, so one that failed must never push out one it
+    /// can. A local backup, with nothing to upload, finishes once checked.
     ///
     /// The service's lock is held only while the snapshot is taken, so a
-    /// deploy's snapshot or a restore doesn't wait for a long upload. Until
-    /// it's finished, no other job's pruning removes it, and no restore reads
-    /// it, as it still has its marker.
+    /// deploy's snapshot or a restore doesn't wait for a long check or
+    /// upload. Until it's finished, no other job's pruning removes it, and
+    /// no restore reads it, as it still has its marker.
     pub async fn take_for_upload(
         &self,
         service: &ManagedService,
@@ -312,6 +388,7 @@ impl Snapshotter {
         progress: &Progress,
     ) -> Result<(Manifest, Uploading), Failure> {
         let busy = self.one_at_a_time(&service.name, cancel, progress).await?;
+        let started = Instant::now();
         let manifest = self
             .capture(
                 service,
@@ -332,6 +409,7 @@ impl Snapshotter {
             service: service.name.clone(),
             id: manifest.id.clone(),
             pre_deploy: reason == crate::PRE_DEPLOY,
+            started,
         };
         drop(busy);
         Ok((manifest, uploading))
@@ -492,21 +570,7 @@ impl Snapshotter {
             }
             Strategy::Mysql => {
                 let out = dir.join("mysql.sql");
-                dump_to_file(
-                    "mysqldump",
-                    &[
-                        "--all-databases",
-                        "--single-transaction",
-                        "--routines",
-                        "--triggers",
-                        "--events",
-                    ],
-                    &out,
-                    None,
-                    cancel,
-                    progress,
-                )
-                .await?;
+                dump_to_file("mysqldump", MYSQLDUMP_ARGS, &out, None, cancel, progress).await?;
                 vec![out]
             }
             Strategy::Redis { .. } => {
@@ -614,6 +678,10 @@ impl Snapshotter {
             files,
             total_bytes: total,
             uploaded_to: None,
+            // Taken to be checked: until the check says otherwise, it was
+            // never checked, whatever stops the job.
+            checked: (mark == Some(NOT_UPLOADED)).then_some(Outcome::NotChecked),
+            took_ms: None,
         };
         write_manifest(dir, &manifest).map_err(|e| Failure::new("record", e.to_string()))?;
 
@@ -621,8 +689,10 @@ impl Snapshotter {
     }
 
     /// Removes the service's oldest snapshots beyond the number kept, never
-    /// the one `protect` names nor one being uploaded. Pre-deploy snapshots
-    /// and everything else are kept separately. Run with the service's lock.
+    /// the one `protect` names nor one being uploaded, and never the last
+    /// good backup, which may stay as one extra: its id is returned then.
+    /// Pre-deploy snapshots and everything else are kept separately. Run
+    /// with the service's lock.
     ///
     /// Only snapshots the panel can restore count toward the number. One
     /// whose upload didn't finish stays only until a newer one is taken,
@@ -637,7 +707,7 @@ impl Snapshotter {
         pre_deploy: bool,
         protect: Option<&str>,
         progress: &Progress,
-    ) {
+    ) -> Option<String> {
         progress.phase("prune", Some(95)).await;
         let dir = self.service_dir(service);
         let group: Vec<Manifest> = self
@@ -698,7 +768,15 @@ impl Snapshotter {
                 capped || oldest_kept.is_some_and(|t| m.created_at < t)
             })
             .map(|(_, m)| m);
-        for old in retention::to_prune(&counted, keep)
+        let (beyond, kept_last_good) = retention::to_prune_keeping_good(&counted, keep);
+        if let Some(good) = &kept_last_good {
+            progress
+                .line(format!(
+                    "kept snapshot {good} beyond the number: no newer backup passed its check"
+                ))
+                .await;
+        }
+        for old in beyond
             .into_iter()
             .chain(stale_uploads)
             .chain(stale_restores)
@@ -709,6 +787,7 @@ impl Snapshotter {
             let _ = std::fs::remove_dir_all(dir.join(&old.id));
             progress.line(format!("pruned snapshot {}", old.id)).await;
         }
+        kept_last_good
     }
 
     /// Restores a snapshot, first taking a pre-restore snapshot of what's
@@ -786,7 +865,7 @@ impl Snapshotter {
             .take_keeping(
                 service,
                 strategy,
-                "pre-restore",
+                crate::PRE_RESTORE,
                 manifest.total_bytes,
                 Some(&manifest.id),
                 Some(NOT_RESTORED),
@@ -950,10 +1029,23 @@ impl Snapshotter {
     }
 }
 
+/// The native MySQL or MariaDB dump's arguments, with `--comments`: its
+/// last line is what the check looks for, and an option file's
+/// `skip-comments` would leave it out.
+const MYSQLDUMP_ARGS: &[&str] = &[
+    "--all-databases",
+    "--single-transaction",
+    "--routines",
+    "--triggers",
+    "--events",
+    "--comments",
+];
+
 /// Dumps every database in a MySQL or MariaDB container as root, with the
-/// password its image was started with (none if it allows that). Run with
-/// `sh -c` inside the container; it has no single quotes.
-pub const MYSQL_DUMP: &str = r#"D=mysqldump; command -v mariadb-dump >/dev/null 2>&1 && D=mariadb-dump; P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if [ -n "$P" ]; then set -- -p"$P"; fi; exec $D --all-databases --single-transaction --routines --triggers --events -uroot "$@""#;
+/// password its image was started with (none if it allows that), with
+/// `--comments` so it always ends with the line the check looks for. Run
+/// with `sh -c` inside the container; it has no single quotes.
+pub const MYSQL_DUMP: &str = r#"D=mysqldump; command -v mariadb-dump >/dev/null 2>&1 && D=mariadb-dump; P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if [ -n "$P" ]; then set -- -p"$P"; fi; exec $D --all-databases --single-transaction --routines --triggers --events --comments -uroot "$@""#;
 
 /// Loads a dump into a MySQL or MariaDB container, the same way.
 pub const MYSQL_CLIENT: &str = r#"C=mysql; command -v mariadb >/dev/null 2>&1 && C=mariadb; P="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; if [ -n "$P" ]; then set -- -p"$P"; fi; exec $C -uroot "$@""#;
@@ -2226,6 +2318,8 @@ mod tests {
             files: vec![],
             total_bytes: 0,
             uploaded_to: None,
+            checked: None,
+            took_ms: None,
         };
         std::fs::write(
             dir.join("manifest.json"),
@@ -2644,5 +2738,296 @@ mod tests {
         assert_eq!(mode(&dir), 0o700);
         let (bytes, _) = crate::sha256_file(&out).await.unwrap();
         assert_eq!(bytes, format!("{}\n", nobody.0).len() as u64);
+    }
+
+    /// A backup run as the panel's are: taken, checked, then uploaded. With
+    /// `corrupt`, its archive is cut in half before the check, as a dump
+    /// cut short would leave it.
+    async fn checked_backup(
+        snapshotter: &Snapshotter,
+        service: &ManagedService,
+        strategy: &Strategy,
+        corrupt: bool,
+    ) -> (String, Verified, Finished) {
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let (mut manifest, uploading) = snapshotter
+            .take_for_upload(service, strategy, "scheduled", 1024, &mut cancel, &progress)
+            .await
+            .unwrap();
+        if corrupt {
+            let archive = snapshotter
+                .service_dir("app")
+                .join(&manifest.id)
+                .join("files.tar.gz");
+            let bytes = std::fs::read(&archive).unwrap();
+            std::fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+        }
+        let verified = uploading
+            .check(
+                &mut manifest,
+                Instant::now() + Duration::from_secs(600),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        // A check that fails doesn't stop the backup: it's still sent, and
+        // counts once that worked.
+        let finished = uploading
+            .finish(true, &mut cancel, &progress)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        (manifest.id, verified, finished)
+    }
+
+    fn checked_on_disk(snapshotter: &Snapshotter, id: &str) -> Option<Outcome> {
+        snapshotter
+            .list("app")
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .checked
+    }
+
+    #[tokio::test]
+    async fn failed_checks_never_push_out_the_newest_backup_that_passed() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+
+        let (good, verified, _) = checked_backup(&snapshotter, &service, &strategy, false).await;
+        assert_eq!(verified.outcome, Outcome::Passed, "{}", verified.message);
+        assert_eq!(checked_on_disk(&snapshotter, &good), Some(Outcome::Passed));
+
+        let (bad1, verified, _) = checked_backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(verified.outcome, Outcome::Failed, "{}", verified.message);
+        assert_eq!(checked_on_disk(&snapshotter, &bad1), Some(Outcome::Failed));
+        let (bad2, _, finished) = checked_backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(finished.kept_last_good.as_deref(), Some(good.as_str()));
+        assert_eq!(
+            ids(&snapshotter),
+            vec![good.clone(), bad1.clone(), bad2.clone()]
+        );
+
+        // However many fail, it's the one extra, never more.
+        let (bad3, _, finished) = checked_backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(finished.kept_last_good.as_deref(), Some(good.as_str()));
+        let kept = vec![good, bad2.clone(), bad3.clone()];
+        assert_eq!(ids(&snapshotter), kept);
+        assert_eq!(finished.snapshots_on_machine, kept);
+
+        // Once a newer one passes, the number holds again.
+        let (next, _, finished) = checked_backup(&snapshotter, &service, &strategy, false).await;
+        assert_eq!(finished.kept_last_good, None);
+        assert_eq!(ids(&snapshotter), vec![bad3, next]);
+    }
+
+    #[tokio::test]
+    async fn a_check_cut_off_by_a_cancel_or_a_crash_is_never_good_and_prunes_nothing() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+        let progress = progress();
+        // From before checks, more than the number: the next prune removes
+        // the oldest.
+        for (id, at) in [
+            ("100-scheduled", 100),
+            ("101-scheduled", 101),
+            ("102-scheduled", 102),
+        ] {
+            listed_backup(&snapshotter, id, at);
+        }
+
+        // Cancelled during the check: the job fails, and nothing is pruned.
+        let (tx, mut cancel) = watch::channel(false);
+        let (mut manifest, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        tx.send(true).unwrap();
+        let failure = uploading
+            .check(
+                &mut manifest,
+                Instant::now() + Duration::from_secs(600),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.phase, "cancelled");
+        drop(uploading);
+        let cancelled = manifest.id;
+
+        // A daemon stopped between the dump and the check's outcome.
+        let (_tx, mut cancel) = watch::channel(false);
+        let (crashed, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        std::mem::forget(uploading);
+
+        for id in [&cancelled, &crashed.id] {
+            assert_eq!(checked_on_disk(&snapshotter, id), Some(Outcome::NotChecked));
+        }
+        assert_eq!(ids(&snapshotter).len(), 5, "nothing was pruned");
+        let good = retention::last_good(&snapshotter.list("app")).map(|m| m.id.clone());
+        assert_eq!(good.as_deref(), Some("102-scheduled"));
+        // The cancelled one never finished, so it can't be restored.
+        assert!(!snapshotter.on_machine("app").contains(&cancelled));
+
+        // A cancel that comes during the upload prunes nothing either.
+        let (tx, mut cancel) = watch::channel(false);
+        let (mut manifest, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        uploading
+            .check(
+                &mut manifest,
+                Instant::now() + Duration::from_secs(600),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        tx.send(true).unwrap();
+        uploading
+            .finish(true, &mut cancel, &progress)
+            .await
+            .unwrap();
+        assert!(ids(&snapshotter).contains(&"100-scheduled".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_check_without_time_left_in_the_job_is_not_checked() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let (mut manifest, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+
+        // Half of what's left goes to the check: too little for gzip -t.
+        let verified = uploading
+            .check(
+                &mut manifest,
+                Instant::now() + Duration::from_secs(2),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            verified.outcome,
+            Outcome::NotChecked,
+            "{}",
+            verified.message
+        );
+        assert_eq!(manifest.checked, Some(Outcome::NotChecked));
+        assert!(manifest.took_ms.is_some());
+        assert_eq!(
+            checked_on_disk(&snapshotter, &manifest.id),
+            Some(Outcome::NotChecked)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pre_restore_snapshot_never_takes_the_place_of_the_last_good_backup() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let snapshotter = snapshotter.keeping(Some(2));
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        // A backup from before checks: no `checked`, like the pre-restore
+        // snapshot about to be taken.
+        let good = snapshotter
+            .take(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(checked_on_disk(&snapshotter, &good), None);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (safety, _) = snapshotter
+            .restore(
+                &service,
+                &strategy,
+                &good,
+                &daemon_services::systemd::SystemdAdapter::default(),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        assert_eq!(checked_on_disk(&snapshotter, &safety), None);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // The pre-restore snapshot is newer and as unchecked, but it may hold
+        // the broken data the restore was meant to fix: the backup stays.
+        let (bad1, _, _) = checked_backup(&snapshotter, &service, &strategy, true).await;
+        let (bad2, _, finished) = checked_backup(&snapshotter, &service, &strategy, true).await;
+        assert_eq!(finished.kept_last_good.as_deref(), Some(good.as_str()));
+        assert_eq!(ids(&snapshotter), vec![good, bad1, bad2]);
+        assert!(!ids(&snapshotter).contains(&safety));
+    }
+
+    #[test]
+    fn a_manifest_from_before_checks_reads_and_writes_as_before() {
+        let old = serde_json::json!({
+            "service": "app", "id": "1-scheduled", "created_at": 1, "reason": "scheduled",
+            "strategy": "tar", "files": [], "total_bytes": 0, "uploaded_to": null,
+        });
+        let manifest: Manifest = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((manifest.checked, manifest.took_ms), (None, None));
+        assert_eq!(serde_json::to_value(&manifest).unwrap(), old);
+
+        let mut new = old;
+        new["checked"] = "not_checked".into();
+        new["took_ms"] = 1200.into();
+        let manifest: Manifest = serde_json::from_value(new).unwrap();
+        assert_eq!(manifest.checked, Some(Outcome::NotChecked));
+        assert_eq!(manifest.took_ms, Some(1200));
+    }
+
+    #[test]
+    fn mysql_dumps_always_write_the_line_their_check_looks_for() {
+        assert!(MYSQLDUMP_ARGS.contains(&"--comments"));
+        assert!(MYSQL_DUMP.contains(" --comments "));
     }
 }
