@@ -1700,12 +1700,14 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
         }
 
         Job::Backup { service, reason } => {
+            // From the job's start, as the runner counts it: finding the
+            // service and its strategy can take a while (docker inspect).
+            let deadline = daemon_jobs::deadline(ctx.timeout);
             let managed = managed(&app, &service).await?;
             let strategy = super::backup_ops::strategy_for(&managed).await?;
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let deadline = daemon_jobs::deadline(ctx.timeout);
             let mut cancel = ctx.cancel.clone();
             let result = super::backup_ops::take_local(
                 &app.snapshotter,
