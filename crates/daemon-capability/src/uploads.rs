@@ -64,8 +64,11 @@ pub fn is_file_name(name: &str) -> bool {
 pub fn is_backup_of(prefix: &str, service: &str, key: &str) -> bool {
     let folder = folder(prefix, service);
     // The prefix's parts and the service's, as they're put together: not
-    // one of them may be `.` or `..`, wherever it is.
-    let plain = folder.split('/').all(|part| part != "." && part != "..")
+    // one of them may be `.` or `..`, wherever it is. The service's own
+    // folder is never empty, so the folder never starts with `/` (a key
+    // with a leading `/`) or ends with one.
+    let plain = !service_folder(service).is_empty()
+        && folder.split('/').all(|part| part != "." && part != "..")
         && !folder.chars().any(char::is_control);
     if !plain {
         return false;
@@ -168,5 +171,16 @@ mod tests {
         assert!(is_backup_of("/", "db", "db/1-x/f"));
         assert!(is_backup_of("//acme//", "db", "acme/db/1-x/f"));
         assert!(!is_backup_of("/", "db", "/db/1-x/f"));
+    }
+
+    #[test]
+    fn a_service_with_no_folder_name_gets_nothing_to_remove() {
+        // Without one, the folder is empty or ends in `/`: a key with a
+        // leading `/`, or an empty part, would pass as a snapshot folder.
+        assert!(!is_backup_of("", "", "/1-x/f"));
+        assert!(!is_backup_of("/", "", "/1-x/f"));
+        assert!(!is_backup_of("", "", "1-x/f"));
+        assert!(!is_backup_of("p", "", "p//1-x/f"));
+        assert!(!is_backup_of("p", "", "p/1-x/f"));
     }
 }
