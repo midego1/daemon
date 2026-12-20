@@ -215,8 +215,8 @@ async fn plan<S: Store + Sync>(
         };
         // A manifest that doesn't read as one, or names another machine,
         // service or snapshot, or none (uploaded before manifests named
-        // their machine), isn't this machine's: it's left alone. So is one
-        // whose `checked` this daemon doesn't know.
+        // their machine), isn't this machine's: it's left alone. A `checked`
+        // this daemon doesn't know reads as not checked, as on the machine.
         let Ok(manifest) = serde_json::from_slice::<Manifest>(&body) else {
             continue;
         };
@@ -1056,8 +1056,17 @@ mod tests {
         assert_eq!(pruned.kept_last_good.as_deref(), Some("200-scheduled"));
 
         // Only failed ones: none stands in, and the newest two are kept.
-        // A check this daemon doesn't know doesn't read as a manifest of
-        // its own, so that one is left alone, as on the machine.
+        let s3 = FakeS3::default();
+        for id in ["100-scheduled", "200-scheduled", "300-scheduled"] {
+            s3.checked(id, "failed");
+        }
+        let pruned = prune(&s3, &Lines::default(), &pass("300-scheduled", 2)).await;
+        assert_eq!(pruned.removed, ["100-scheduled"]);
+        assert_eq!(pruned.kept_last_good, None);
+
+        // A check this daemon doesn't know, from a later daemon, reads as
+        // not checked, as on the machine (#83): with only failed ones newer,
+        // it stands in as the last good one.
         let s3 = FakeS3::default();
         for id in ["100-scheduled", "200-scheduled", "300-scheduled"] {
             s3.checked(id, "failed");
@@ -1065,7 +1074,7 @@ mod tests {
         s3.checked("50-scheduled", "something-new");
         let pruned = prune(&s3, &Lines::default(), &pass("300-scheduled", 2)).await;
         assert_eq!(pruned.removed, ["100-scheduled"]);
-        assert_eq!(pruned.kept_last_good, None);
+        assert_eq!(pruned.kept_last_good.as_deref(), Some("50-scheduled"));
         assert!(s3.keys().iter().any(|k| k.contains("/50-scheduled/")));
 
         // A failed one beyond the number goes: it never stands in, even
