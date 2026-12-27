@@ -529,8 +529,6 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
-
     use super::*;
 
     #[test]
@@ -676,9 +674,13 @@ mod tests {
     /// The end of a body stayed in the TLS session when the socket was full
     /// at the last write, so the server waited for it and the client for an
     /// answer, until the timeout. Whether the socket is full at that moment
-    /// hangs on the body's size, so this sends a range of them.
+    /// hangs on the body's size, so this sends a range of them. Linux only:
+    /// macOS refuses this segment size on a socket that isn't connected.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sends_all_of_a_body_to_a_server_that_is_slow_to_read() {
+        use std::os::fd::AsRawFd;
+
         let mut requests = tokio::task::JoinSet::new();
 
         for size in (192..=640).step_by(64).map(|kb| kb * 1024) {
