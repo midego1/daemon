@@ -296,6 +296,9 @@ impl Client {
                 }
                 None => {}
             }
+            // With the socket full, the last of what was written is still in
+            // the TLS session, and reading never sends it.
+            tls.flush().await?;
 
             let mut raw = Vec::new();
             let mut chunk = [0u8; 16 * 1024];
@@ -526,6 +529,8 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
+
     use super::*;
 
     #[test]
@@ -612,8 +617,9 @@ mod tests {
         assert_eq!(parse_response(raw, "example").unwrap().body, b"Wikipedia");
     }
 
-    #[tokio::test]
-    async fn puts_a_file_from_disk_byte_for_byte() {
+    /// A TLS server for `localhost` with a new certificate, and what a
+    /// client needs to trust it.
+    fn localhost_tls() -> (tokio_rustls::TlsAcceptor, Trust) {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
@@ -626,39 +632,120 @@ mod tests {
                 rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let trust = Trust::pinned_pem(cert.pem().as_bytes()).unwrap();
+
+        (tokio_rustls::TlsAcceptor::from(Arc::new(server)), trust)
+    }
+
+    /// Reads one request and answers it, giving back its headers and as much
+    /// of its body as came. A body cut short gets no answer.
+    async fn answer_one(
+        tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    ) -> (String, usize, Vec<u8>) {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        let head_end = loop {
+            let n = tls.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "headers ended early");
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        while raw.len() < head_end + len {
+            match tls.read(&mut chunk).await {
+                Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                // The client hung up.
+                _ => return (head, len, raw[head_end..].to_vec()),
+            }
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        tls.shutdown().await.unwrap();
+        (head, len, raw[head_end..].to_vec())
+    }
+
+    /// The end of a body stayed in the TLS session when the socket was full
+    /// at the last write, so the server waited for it and the client for an
+    /// answer, until the timeout. Whether the socket is full at that moment
+    /// hangs on the body's size, so this sends a range of them.
+    #[tokio::test]
+    async fn sends_all_of_a_body_to_a_server_that_is_slow_to_read() {
+        let mut requests = tokio::task::JoinSet::new();
+
+        for size in (192..=640).step_by(64).map(|kb| kb * 1024) {
+            requests.spawn(async move {
+                let (acceptor, trust) = localhost_tls();
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(4096).unwrap();
+                // Loopback's 64 KB segments get a send buffer of megabytes.
+                // With Ethernet's the client's is as small as on a real
+                // network.
+                let mss: libc::c_int = 1460;
+                let set = unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_MAXSEG,
+                        (&raw const mss).cast(),
+                        std::mem::size_of_val(&mss) as libc::socklen_t,
+                    )
+                };
+                assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let listener = socket.listen(1).unwrap();
+                let port = listener.local_addr().unwrap().port();
+
+                let received = tokio::spawn(async move {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(tcp).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    answer_one(&mut tls).await
+                });
+
+                let result = Client::new(trust, "test")
+                    .with_timeout(Duration::from_secs(5))
+                    .post(
+                        &format!("https://localhost:{port}/"),
+                        &[],
+                        &vec![b'x'; size],
+                    )
+                    .await;
+                let (_, promised, got) = received.await.unwrap();
+                (promised, got.len(), result.map(|r| r.status))
+            });
+        }
+
+        let mut failed: Vec<String> = Vec::new();
+        for (promised, got, result) in requests.join_all().await {
+            if got != promised || !matches!(result, Ok(200)) {
+                failed.push(format!(
+                    "Content-Length {promised}, received {got}: {result:?}"
+                ));
+            }
+        }
+        failed.sort();
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn puts_a_file_from_disk_byte_for_byte() {
+        let (acceptor, trust) = localhost_tls();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
         let received = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(tcp).await.unwrap();
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 64 * 1024];
-            let head_end = loop {
-                let n = tls.read(&mut chunk).await.unwrap();
-                raw.extend_from_slice(&chunk[..n]);
-                if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break i + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
-            let len: usize = head
-                .lines()
-                .find_map(|l| l.strip_prefix("Content-Length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            while raw.len() < head_end + len {
-                let n = tls.read(&mut chunk).await.unwrap();
-                assert!(n > 0, "body ended early");
-                raw.extend_from_slice(&chunk[..n]);
-            }
-            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            tls.shutdown().await.unwrap();
-            (head, raw[head_end..].to_vec())
+            answer_one(&mut tls).await
         });
 
         // Bigger than one read chunk many times over, and not a multiple of it.
@@ -666,7 +753,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &body).unwrap();
 
-        let client = Client::new(Trust::pinned_pem(cert.pem().as_bytes()).unwrap(), "test");
+        let client = Client::new(trust, "test");
         let response = client
             .put_file(
                 &format!("https://localhost:{port}/bucket/key"),
@@ -676,7 +763,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (head, got) = received.await.unwrap();
+        let (head, _, got) = received.await.unwrap();
         assert_eq!(response.status, 200);
         assert!(head.starts_with("PUT /bucket/key HTTP/1.1\r\n"));
         assert!(head.contains(&format!("\r\nHost: localhost:{port}\r\n")));
